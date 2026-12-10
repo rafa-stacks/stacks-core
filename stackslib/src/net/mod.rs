@@ -102,6 +102,7 @@ pub mod poll;
 pub mod prune;
 pub mod relay;
 pub mod rpc;
+pub mod rpc_server;
 pub mod rpc_state;
 pub mod server;
 pub mod stackerdb;
@@ -111,10 +112,15 @@ pub mod transport;
 pub mod unsolicited;
 
 pub use crate::net::neighbors::{NeighborComms, PeerNetworkComms};
+pub use crate::net::rpc_server::{
+    default_rpc_threads, ReadOnlyContextFactory, RpcServer, RpcServerConfig, RpcServerHandle,
+    WriteContextFactory, DEFAULT_MAX_INFLIGHT_RPC_REQUESTS, DEFAULT_RPC_IO_POLL_TIMEOUT_MS,
+    DEFAULT_RPC_RELAY_CHANNEL_CAPACITY, DEFAULT_RPC_WORKER_STACK_SIZE,
+};
 pub use crate::net::rpc_state::{
     ActivePeerSnapshot, ProposalThreadTracker, ReadOnlyNodeState, ReadOnlyRPCHandlerArgs,
     ReadOnlyRpcContext, ReadOnlyRpcContextPaths, RpcNetworkSnapshot, RpcNetworkSnapshotHandle,
-    RpcRelaySender, WriteRpcContext,
+    RpcRelaySender, UnconfirmedStateSyncHook, WriteRpcContext,
 };
 use crate::net::stackerdb::{StackerDBConfig, StackerDBSyncResult};
 

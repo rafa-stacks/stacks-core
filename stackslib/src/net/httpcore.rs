@@ -1184,7 +1184,11 @@ impl StacksHttp {
 
     /// Find the HTTP request handler to use to process the reply, given the request path.
     /// Returns the index into the list of handlers
-    fn find_response_handler(&self, request_verb: &str, request_path: &str) -> Option<usize> {
+    pub(crate) fn find_response_handler(
+        &self,
+        request_verb: &str,
+        request_path: &str,
+    ) -> Option<usize> {
         for (i, route) in self.routes.iter().enumerate() {
             if request_verb != route.verb {
                 continue;

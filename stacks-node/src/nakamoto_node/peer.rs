@@ -26,9 +26,12 @@ use stacks::chainstate::stacks::miner::signal_mining_blocked;
 use stacks::core::mempool::MemPoolDB;
 use stacks::cost_estimates::metrics::{CostMetric, UnitMetric};
 use stacks::cost_estimates::{CostEstimator, FeeEstimator, UnitEstimator};
+use stacks::net::connection::ConnectionOptions;
 use stacks::net::dns::{DNSClient, DNSResolver};
 use stacks::net::p2p::PeerNetwork;
-use stacks::net::RPCHandlerArgs;
+use stacks::net::{
+    ProposalThreadTracker, RPCHandlerArgs, RpcNetworkSnapshotHandle, RpcRelaySender,
+};
 use stacks_common::util::hash::Sha256Sum;
 
 use crate::burnchains::make_bitcoin_indexer;
@@ -86,10 +89,10 @@ impl PeerThread {
 
         // NOTE: these must be instantiated in the thread context, since it can't be safely sent
         // between threads
-        let fee_estimator_opt = self.config.make_fee_estimator();
+        let fee_estimator_opt = self.config.make_fee_estimator_readonly();
         let cost_estimator = self
             .config
-            .make_cost_estimator()
+            .make_cost_estimator_readonly()
             .unwrap_or_else(|| Box::new(UnitEstimator));
         let cost_metric = self
             .config
@@ -164,7 +167,7 @@ impl PeerThread {
         )
         .expect("FATAL: could not open sortition DB");
 
-        let chainstate =
+        let mut chainstate =
             open_chainstate_with_faults(&config).expect("FATAL: could not open chainstate DB");
 
         let p2p_sock: SocketAddr = config
@@ -172,19 +175,22 @@ impl PeerThread {
             .p2p_bind
             .parse()
             .unwrap_or_else(|_| panic!("Failed to parse socket: {}", &config.node.p2p_bind));
-        let rpc_sock = config
-            .node
-            .rpc_bind
-            .parse()
-            .unwrap_or_else(|_| panic!("Failed to parse socket: {}", &config.node.rpc_bind));
 
         let did_bind = net
-            .try_bind(&p2p_sock, &rpc_sock)
-            .expect("BUG: PeerNetwork could not bind");
+            .try_bind_p2p_only(&p2p_sock)
+            .expect("BUG: PeerNetwork could not bind P2P");
 
         if !did_bind {
-            info!("`PeerNetwork::bind()` skipped, already bound");
+            info!("`PeerNetwork::bind_p2p_only()` skipped, already bound");
         }
+
+        // Warm the initial RPC network snapshot so inbound HTTP requests see accurate tips
+        // immediately after startup.
+        let ibd = globals.sync_comms.get_ibd();
+        let _ = net.refresh_local_peer();
+        let _ = net.refresh_burnchain_view(&sortdb, &mut chainstate, ibd);
+        let _ = net.refresh_sortition_view(&sortdb);
+        net.publish_rpc_snapshot(ibd);
 
         let poll_timeout = config.get_poll_time();
         PeerThread {
@@ -199,6 +205,28 @@ impl PeerThread {
             num_download_passes: 0,
             last_burn_block_height: 0,
         }
+    }
+
+    pub fn attach_http_relay(&mut self, capacity: usize) -> RpcRelaySender {
+        self.net
+            .attach_http_relay(capacity)
+            .expect("FATAL: failed to attach HTTP relay channel to PeerNetwork")
+    }
+
+    pub fn rpc_snapshot_handle(&self) -> RpcNetworkSnapshotHandle {
+        self.net.rpc_snapshot_handle()
+    }
+
+    pub fn proposal_thread_tracker(&self) -> ProposalThreadTracker {
+        self.net.proposal_thread_tracker()
+    }
+
+    pub fn connection_opts(&self) -> ConnectionOptions {
+        self.net.connection_opts.clone()
+    }
+
+    pub fn mempool_path(&self) -> String {
+        self.mempool.path().to_string()
     }
 
     /// Check if the StackerDB config needs to be updated (by looking

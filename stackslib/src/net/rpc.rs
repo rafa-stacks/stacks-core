@@ -26,15 +26,41 @@ use stacks_common::util::get_epoch_time_secs;
 
 use crate::monitoring;
 use crate::net::connection::{ConnectionHttp, ConnectionOptions, ReplyHandleHttp};
-use crate::net::http::HttpResponseContents;
+use crate::net::http::{HttpResponseContents, HttpResponsePreamble};
 use crate::net::httpcore::{
-    HttpPreambleExtensions as _, RPCRouteTable, StacksHttp, StacksHttpMessage, StacksHttpRequest,
-    StacksHttpResponse, HTTP_REQUEST_ID_RESERVED,
+    HttpPreambleExtensions as _, RPCRequestHandler, RPCRouteTable, StacksHttp, StacksHttpMessage,
+    StacksHttpRequest, StacksHttpResponse, HTTP_REQUEST_ID_RESERVED,
 };
 use crate::net::{Error as net_error, StacksMessageType, StacksNodeState};
 use crate::util_lib::strings::UrlString;
 
 pub const STREAM_CHUNK_SIZE: u64 = 4096;
+
+/// Outcome of popping one parsed inbound HTTP message from `ConversationHttp` for
+/// asynchronous execution on `RpcServer` worker threads.
+pub enum InboundHttpMessage {
+    /// A matched RPC request ready to be dispatched to a read-only or write worker.
+    Request {
+        handler: Box<dyn RPCRequestHandler>,
+        request: StacksHttpRequest,
+        metrics_id: String,
+    },
+    /// A request that immediately produced a direct HTTP response (e.g., 404 or 405)
+    /// without needing a worker thread.
+    DirectResponse {
+        response_preamble: HttpResponsePreamble,
+        response_contents: HttpResponseContents,
+        keep_alive: bool,
+        verb: String,
+        path: String,
+        latency_ms: u128,
+    },
+    /// A malformed request that failed HTTP parsing and already produced an error response.
+    ParseError {
+        path: String,
+        response: StacksHttpResponse,
+    },
+}
 
 pub struct ConversationHttp {
     /// send/receive buffering state-machine for interfacing with a non-blocking socket
@@ -244,6 +270,92 @@ impl ConversationHttp {
         self.reply_streams
             .push_back((reply, response_body, keep_alive));
         Ok(relay_msg_opt)
+    }
+
+    /// Whether this conversation has at least one parsed inbound HTTP message waiting in its inbox.
+    pub fn has_pending_inbox(&self) -> bool {
+        self.connection.inbox_len() > 0
+    }
+
+    /// Pop a single parsed inbound HTTP message for asynchronous worker dispatch.
+    ///
+    /// Returns `Ok(None)` if the inbox is empty (or contained an unexpected outbound response
+    /// message, which is ignored on inbound-only RPC connections).
+    pub fn try_pop_inbound_request(&mut self) -> Result<Option<InboundHttpMessage>, net_error> {
+        let Some(msg) = self.connection.next_inbox_message() else {
+            return Ok(None);
+        };
+
+        match msg {
+            StacksHttpMessage::Request(mut req) => {
+                self.total_request_count += 1;
+                self.last_request_timestamp = get_epoch_time_secs();
+                let metrics_id = self
+                    .connection
+                    .protocol
+                    .metrics_identifier(&mut req)
+                    .to_string();
+                match self.connection.protocol.try_take_request_handler(&req) {
+                    Ok(handler) => Ok(Some(InboundHttpMessage::Request {
+                        handler,
+                        request: req,
+                        metrics_id,
+                    })),
+                    Err(Ok((response_preamble, response_contents))) => {
+                        let keep_alive = req.preamble().keep_alive;
+                        let verb = req.verb().to_string();
+                        let path = req.request_path().to_string();
+                        let latency_ms = req.duration_ms();
+                        Ok(Some(InboundHttpMessage::DirectResponse {
+                            response_preamble,
+                            response_contents,
+                            keep_alive,
+                            verb,
+                            path,
+                            latency_ms,
+                        }))
+                    }
+                    Err(Err(e)) => Err(e),
+                }
+            }
+            StacksHttpMessage::Error(path, response) => {
+                self.last_request_timestamp = get_epoch_time_secs();
+                Ok(Some(InboundHttpMessage::ParseError { path, response }))
+            }
+            StacksHttpMessage::Response(_) => {
+                // Inbound RPC server connections should never receive HTTP responses; ignore.
+                debug!(
+                    "{:?}: Dropping unexpected HTTP response on inbound RPC socket",
+                    &self
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Queue a completed HTTP response (produced by a worker thread or backpressure handler)
+    /// onto this conversation's outbound reply stream.
+    pub fn queue_response(
+        &mut self,
+        mut response_preamble: HttpResponsePreamble,
+        response_body: HttpResponseContents,
+        keep_alive: bool,
+        canonical_stacks_tip_height: Option<u64>,
+    ) -> Result<(), net_error> {
+        let mut reply = self.connection.make_relay_handle(self.conn_id)?;
+
+        // All successful RPC responses MUST include the canonical stacks tip height header.
+        if response_preamble.is_success() {
+            if let Some(tip_height) = canonical_stacks_tip_height {
+                response_preamble.set_canonical_stacks_tip_height(Some(tip_height));
+            }
+        }
+
+        response_preamble.content_length = response_body.content_length();
+        response_preamble.consensus_serialize(&mut reply)?;
+        self.reply_streams
+            .push_back((reply, response_body, keep_alive));
+        Ok(())
     }
 
     /// Make progress on outbound requests.

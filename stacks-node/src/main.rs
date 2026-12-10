@@ -39,6 +39,7 @@ pub mod keychain;
 pub mod nakamoto_node;
 pub mod neon_node;
 pub mod operations;
+pub mod rpc_server;
 pub mod run_loop;
 pub mod syncctl;
 

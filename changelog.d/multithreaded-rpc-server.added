@@ -1,0 +1,1 @@
+Separated inbound HTTP RPC serving from `PeerNetwork` into a dedicated multi-threaded `RpcServer` (`rpc-io` reactor, per-worker read-only SQLite/MARF thread pool, serialized write-RPC lane with immediate P2P relay wakeup, and HTTP 503 backpressure) and wired it into both Nakamoto and Neon nodes.

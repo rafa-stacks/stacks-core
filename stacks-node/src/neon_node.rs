@@ -149,6 +149,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, TrySendError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fs, mem, thread};
@@ -194,13 +195,16 @@ use stacks::cost_estimates::metrics::{CostMetric, UnitMetric};
 use stacks::cost_estimates::{CostEstimator, FeeEstimator, UnitEstimator};
 use stacks::monitoring::{increment_stx_blocks_mined_counter, update_active_miners_count_gauge};
 use stacks::net::atlas::{AtlasConfig, AtlasDB};
+use stacks::net::connection::ConnectionOptions;
 use stacks::net::db::{LocalPeer, PeerDB};
 use stacks::net::dns::{DNSClient, DNSResolver};
 use stacks::net::p2p::PeerNetwork;
 use stacks::net::relay::Relayer;
 use stacks::net::stackerdb::{StackerDBConfig, StackerDBSync, StackerDBs, MINER_SLOT_COUNT};
 use stacks::net::{
-    Error as NetError, NetworkResult, PeerNetworkComms, RPCHandlerArgs, ServiceFlags,
+    Error as NetError, NetworkResult, PeerNetworkComms, ProposalThreadTracker, RPCHandlerArgs,
+    RpcNetworkSnapshotHandle, RpcRelaySender, RpcServerHandle, ServiceFlags,
+    UnconfirmedStateSyncHook, DEFAULT_RPC_RELAY_CHANNEL_CAPACITY,
 };
 use stacks::util_lib::strings::{UrlString, VecDisplay};
 use stacks::{monitoring, version_string};
@@ -295,6 +299,8 @@ pub struct StacksNode {
     pub p2p_thread_handle: JoinHandle<Option<PeerNetwork>>,
     /// handle to the relayer thread
     pub relayer_thread_handle: JoinHandle<()>,
+    /// handle to the dedicated multi-threaded HTTP RPC server
+    pub rpc_server_handle: RpcServerHandle,
 }
 
 /// Fault injection logic to artificially increase the length of a tenure.
@@ -4402,7 +4408,7 @@ impl PeerThread {
         )
         .expect("FATAL: could not open sortition DB");
 
-        let chainstate =
+        let mut chainstate =
             open_chainstate_with_faults(&config).expect("FATAL: could not open chainstate DB");
 
         let p2p_sock: SocketAddr = config
@@ -4410,14 +4416,17 @@ impl PeerThread {
             .p2p_bind
             .parse()
             .unwrap_or_else(|_| panic!("Failed to parse socket: {}", &config.node.p2p_bind));
-        let rpc_sock = config
-            .node
-            .rpc_bind
-            .parse()
-            .unwrap_or_else(|_| panic!("Failed to parse socket: {}", &config.node.rpc_bind));
 
-        net.bind(&p2p_sock, &rpc_sock)
-            .expect("BUG: PeerNetwork could not bind or is already bound");
+        net.try_bind_p2p_only(&p2p_sock)
+            .expect("BUG: PeerNetwork could not bind P2P");
+
+        // Warm the initial RPC network snapshot so inbound HTTP requests see accurate tips
+        // immediately after startup.
+        let ibd = globals.sync_comms.get_ibd();
+        let _ = net.refresh_local_peer();
+        let _ = net.refresh_burnchain_view(&sortdb, &mut chainstate, ibd);
+        let _ = net.refresh_sortition_view(&sortdb);
+        net.publish_rpc_snapshot(ibd);
 
         let poll_timeout = config.get_poll_time();
 
@@ -4434,6 +4443,44 @@ impl PeerThread {
             num_download_passes: 0,
             last_burn_block_height: 0,
         }
+    }
+
+    pub fn attach_http_relay(&mut self, capacity: usize) -> RpcRelaySender {
+        self.net
+            .as_mut()
+            .expect("BUG: PeerNetwork missing")
+            .attach_http_relay(capacity)
+            .expect("FATAL: failed to attach HTTP relay channel to PeerNetwork")
+    }
+
+    pub fn rpc_snapshot_handle(&self) -> RpcNetworkSnapshotHandle {
+        self.net
+            .as_ref()
+            .expect("BUG: PeerNetwork missing")
+            .rpc_snapshot_handle()
+    }
+
+    pub fn proposal_thread_tracker(&self) -> ProposalThreadTracker {
+        self.net
+            .as_ref()
+            .expect("BUG: PeerNetwork missing")
+            .proposal_thread_tracker()
+    }
+
+    pub fn connection_opts(&self) -> ConnectionOptions {
+        self.net
+            .as_ref()
+            .expect("BUG: PeerNetwork missing")
+            .connection_opts
+            .clone()
+    }
+
+    pub fn mempool_path(&self) -> String {
+        self.mempool
+            .as_ref()
+            .expect("BUG: MemPoolDB missing")
+            .path()
+            .to_string()
     }
 
     /// Do something with mutable references to the mempool, sortdb, and chainstate
@@ -4885,10 +4932,10 @@ impl StacksNode {
 
         // NOTE: these must be instantiated in the thread context, since it can't be safely sent
         // between threads
-        let fee_estimator_opt = p2p_thread.config.make_fee_estimator();
+        let fee_estimator_opt = p2p_thread.config.make_fee_estimator_readonly();
         let cost_estimator = p2p_thread
             .config
-            .make_cost_estimator()
+            .make_cost_estimator_readonly()
             .unwrap_or_else(|| Box::new(UnitEstimator));
         let cost_metric = p2p_thread
             .config
@@ -5024,7 +5071,35 @@ impl StacksNode {
             .expect("FATAL: failed to start relayer thread");
 
         let p2p_event_dispatcher = runloop.get_event_dispatcher();
-        let p2p_thread = PeerThread::new(runloop, p2p_net);
+        let rpc_event_dispatcher = p2p_event_dispatcher.clone();
+        let mut p2p_thread = PeerThread::new(runloop, p2p_net);
+        let rpc_relay_sender = p2p_thread.attach_http_relay(DEFAULT_RPC_RELAY_CHANNEL_CAPACITY);
+        let rpc_snapshot_handle = p2p_thread.rpc_snapshot_handle();
+        let rpc_proposal_thread = p2p_thread.proposal_thread_tracker();
+        let rpc_connection_opts = p2p_thread.connection_opts();
+        let rpc_mempool_path = p2p_thread.mempool_path();
+
+        let unconfirmed_globals = globals.clone();
+        let unconfirmed_sync: UnconfirmedStateSyncHook = Arc::new(move |chainstate, sortdb| {
+            let _ = Relayer::setup_unconfirmed_state_readonly(chainstate, sortdb);
+            unconfirmed_globals.recv_unconfirmed_txs(chainstate);
+        });
+
+        let rpc_server_handle = crate::rpc_server::spawn_node_rpc_server(
+            &config,
+            runloop.get_burnchain().pox_constants,
+            atlas_config.clone(),
+            rpc_connection_opts,
+            rpc_mempool_path,
+            rpc_snapshot_handle,
+            rpc_proposal_thread,
+            rpc_relay_sender,
+            rpc_event_dispatcher,
+            None,
+            globals.should_keep_running.clone(),
+            Some(unconfirmed_sync),
+        );
+
         let p2p_thread_handle = thread::Builder::new()
             .stack_size(BLOCK_PROCESSOR_STACK_SIZE)
             .name(format!(
@@ -5046,6 +5121,7 @@ impl StacksNode {
             is_miner,
             p2p_thread_handle,
             relayer_thread_handle,
+            rpc_server_handle,
         }
     }
 
@@ -5234,6 +5310,9 @@ impl StacksNode {
 
     /// Join all inner threads
     pub fn join(self) -> Option<PeerNetwork> {
+        // Shut down the HTTP RPC server first so `rpc_bind` is released before any
+        // Neon -> Nakamoto transition binds the new RPC server on the same port.
+        self.rpc_server_handle.shutdown_and_join();
         self.relayer_thread_handle.join().unwrap();
         self.p2p_thread_handle.join().unwrap()
     }

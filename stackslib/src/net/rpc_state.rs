@@ -493,6 +493,12 @@ pub struct ReadOnlyRpcContextPaths {
     pub atlas_config: AtlasConfig,
 }
 
+/// Optional hook invoked on a worker's `StacksChainState` before handling an RPC request.
+///
+/// Used by the Epoch 2.x (Neon) node to synchronize read-only `unconfirmed_state` and
+/// `unconfirmed_txs` from `NeonGlobals`. Unused (`None`) in Nakamoto.
+pub type UnconfirmedStateSyncHook = Arc<dyn Fn(&mut StacksChainState, &SortitionDB) + Send + Sync>;
+
 /// Per-worker-thread owned read-only RPC execution context.
 ///
 /// Every database handle inside this struct is opened strictly read-only
@@ -512,6 +518,7 @@ pub struct ReadOnlyRpcContext {
     genesis_chainstate_hash: Sha256Sum,
     txindex: bool,
     network_snapshot: RpcNetworkSnapshotHandle,
+    unconfirmed_state_sync: Option<UnconfirmedStateSyncHook>,
 }
 
 impl ReadOnlyRpcContext {
@@ -546,7 +553,20 @@ impl ReadOnlyRpcContext {
             genesis_chainstate_hash,
             txindex,
             network_snapshot,
+            unconfirmed_state_sync: None,
         }
+    }
+
+    /// Configure an optional hook to synchronize Epoch 2.x unconfirmed microblock state
+    /// prior to handling each request.
+    pub fn with_unconfirmed_state_sync(mut self, hook: Option<UnconfirmedStateSyncHook>) -> Self {
+        self.unconfirmed_state_sync = hook;
+        self
+    }
+
+    /// Borrow the underlying read-only `StacksChainState` mutably (e.g. for fault-injection flags).
+    pub fn chainstate_mut(&mut self) -> &mut StacksChainState {
+        &mut self.chainstate
     }
 
     /// Open all databases in strict read-only mode (`SQLITE_OPEN_READ_ONLY`) from disk paths.
@@ -620,6 +640,10 @@ impl ReadOnlyRpcContext {
             ));
         }
 
+        if let Some(ref sync_hook) = self.unconfirmed_state_sync {
+            sync_hook(&mut self.chainstate, &self.sortdb);
+        }
+
         let snapshot = self.network_snapshot.load();
         let rpc_args = ReadOnlyRPCHandlerArgs {
             exit_at_block_height: self.exit_at_block_height,
@@ -674,6 +698,7 @@ pub struct WriteRpcContext {
     genesis_chainstate_hash: Sha256Sum,
     txindex: bool,
     relay_sender: Option<RpcRelaySender>,
+    unconfirmed_state_sync: Option<UnconfirmedStateSyncHook>,
 }
 
 impl WriteRpcContext {
@@ -715,7 +740,15 @@ impl WriteRpcContext {
             genesis_chainstate_hash,
             txindex,
             relay_sender,
+            unconfirmed_state_sync: None,
         }
+    }
+
+    /// Configure an optional hook to synchronize Epoch 2.x unconfirmed microblock state
+    /// prior to handling each request.
+    pub fn with_unconfirmed_state_sync(mut self, hook: Option<UnconfirmedStateSyncHook>) -> Self {
+        self.unconfirmed_state_sync = hook;
+        self
     }
 
     /// Current canonical Stacks tip height from the latest published snapshot.
@@ -743,6 +776,10 @@ impl WriteRpcContext {
         ),
         NetError,
     > {
+        if let Some(ref sync_hook) = self.unconfirmed_state_sync {
+            sync_hook(&mut self.chainstate, &self.sortdb);
+        }
+
         let snapshot = self.network_snapshot.load();
         let event_observer_ref: Option<&dyn MemPoolEventDispatcher> = self
             .event_observer

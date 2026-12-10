@@ -59,6 +59,8 @@ pub struct NetworkState {
     event_map: HashMap<usize, usize>, // map socket events to their registered server socket (including server sockets)
     /// readiness sources that aren't sockets, by event ID (see `register_waker()`)
     wakers: HashMap<usize, mio::Registration>,
+    /// virtual server groups for outbound-only client sockets without a listening TCP socket
+    client_groups: HashSet<usize>,
     /// event IDs reserved with `reserve_event_id()`
     reserved: HashSet<usize>,
 }
@@ -80,8 +82,13 @@ impl NetworkState {
             count: 1,
             event_map: HashMap::new(),
             wakers: HashMap::new(),
+            client_groups: HashSet::new(),
             reserved: HashSet::new(),
         })
+    }
+
+    fn total_event_slots(&self) -> usize {
+        self.event_capacity + self.servers.len() + self.client_groups.len()
     }
 
     #[cfg_attr(test, mutants::skip)]
@@ -177,6 +184,20 @@ impl NetworkState {
         Ok((next_server_event, local_addr))
     }
 
+    /// Register a virtual server group for outbound-only client sockets (no listening
+    /// `TcpListener`). Client sockets registered under the returned handle report readiness
+    /// in `poll()` under that handle, just like sockets owned by a bound server socket.
+    pub fn register_client_group(&mut self) -> Result<usize, net_error> {
+        let group_id = self.next_event_id()?;
+        assert!(
+            !self.event_map.contains_key(&group_id),
+            "BUG: failed to generate an unused client group event ID"
+        );
+        self.client_groups.insert(group_id);
+        self.event_map.insert(group_id, 0);
+        Ok(group_id)
+    }
+
     /// Register a socket for read/write notifications with this poller.
     /// Try to use the given hint_event_id value, but generate a different event ID if it's been
     /// taken.
@@ -187,7 +208,7 @@ impl NetworkState {
         hint_event_id: usize,
         sock: &mio_net::TcpStream,
     ) -> Result<usize, net_error> {
-        let hint_event_id = hint_event_id % (self.event_capacity + self.servers.len());
+        let hint_event_id = hint_event_id % self.total_event_slots();
         if let Some(x) = self.event_map.get(&server_event_id) {
             if !self.is_server_event_id(server_event_id) {
                 // not a server event
@@ -210,11 +231,10 @@ impl NetworkState {
         };
 
         assert!(
-            self.event_map.len() <= self.event_capacity + self.servers.len(),
-            "BUG: event map exceeded event capacity ({} > {} + {})",
+            self.event_map.len() <= self.total_event_slots(),
+            "BUG: event map exceeded event capacity ({} > {})",
             self.event_map.len(),
-            self.event_capacity,
-            self.servers.len()
+            self.total_event_slots(),
         );
 
         self.poll
@@ -321,11 +341,12 @@ impl NetworkState {
         }
     }
 
-    /// Is this the event ID of one of our server sockets?
+    /// Is this the event ID of one of our server sockets or client groups?
     fn is_server_event_id(&self, event_id: usize) -> bool {
         self.servers
             .iter()
             .any(|server| usize::from(server.server_event) == event_id)
+            || self.client_groups.contains(&event_id)
     }
 
     fn make_next_event_id(&self, cur_count: usize, in_use: &HashSet<usize>) -> Option<usize> {
@@ -333,10 +354,11 @@ impl NetworkState {
 
         let mut in_use_count = 0;
         let mut event_map_count = 0;
+        let total_slots = self.total_event_slots();
 
-        for _ in 0..(self.event_capacity + self.servers.len()) {
+        for _ in 0..total_slots {
             if self.event_map.contains_key(&ret) || in_use.contains(&ret) {
-                ret = (ret + 1) % (self.event_capacity + self.servers.len());
+                ret = (ret + 1) % total_slots;
 
                 if in_use.contains(&ret) {
                     in_use_count += 1;
@@ -360,7 +382,7 @@ impl NetworkState {
         let ret = self
             .make_next_event_id(self.count, &HashSet::new())
             .ok_or(net_error::TooManyPeers)?;
-        self.count = (ret + 1) % (self.event_capacity + self.servers.len());
+        self.count = (ret + 1) % self.total_event_slots();
         Ok(ret)
     }
 
@@ -445,6 +467,9 @@ impl NetworkState {
         for waker_event_id in self.wakers.keys() {
             poll_states.insert(*waker_event_id, NetworkPollState::new());
         }
+        for group_id in self.client_groups.iter() {
+            poll_states.insert(*group_id, NetworkPollState::new());
+        }
 
         let mut new_events = HashSet::new();
 
@@ -494,8 +519,7 @@ impl NetworkState {
                             }
                         };
 
-                        self.count =
-                            (next_event_id + 1) % (self.event_capacity + self.servers.len());
+                        self.count = (next_event_id + 1) % self.total_event_slots();
 
                         new_events.insert(next_event_id);
 

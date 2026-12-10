@@ -64,6 +64,30 @@ where
     res
 }
 
+/// Instrument an RPC handler invocation executed outside of `ConversationHttp` (e.g., on
+/// a multi-threaded `RpcServer` worker thread) with the same RPC counter and per-endpoint
+/// latency histogram used by `instrument_http_request_handler`.
+pub fn instrument_rpc_call<F, R>(
+    #[allow(unused_variables)] metrics_identifier: &str,
+    handler: F,
+) -> R
+where
+    F: FnOnce() -> R,
+{
+    #[cfg(feature = "monitoring_prom")]
+    increment_rpc_calls_counter();
+
+    #[cfg(feature = "monitoring_prom")]
+    let timer = prometheus::new_rpc_call_timer(metrics_identifier);
+
+    let res = handler();
+
+    #[cfg(feature = "monitoring_prom")]
+    timer.stop_and_record();
+
+    res
+}
+
 pub fn increment_stx_blocks_received_counter() {
     #[cfg(feature = "monitoring_prom")]
     prometheus::STX_BLOCKS_RECEIVED_COUNTER.inc();

@@ -60,6 +60,7 @@ use crate::net::poll::{NetworkPollState, NetworkState};
 use crate::net::relay::{RelayerStats, *};
 use crate::net::rpc_state::{
     ActivePeerSnapshot, ProposalThreadTracker, RpcNetworkSnapshot, RpcNetworkSnapshotHandle,
+    RpcRelaySender,
 };
 use crate::net::server::*;
 use crate::net::stackerdb::{StackerDBConfig, StackerDBSync, StackerDBTx, StackerDBs};
@@ -692,6 +693,12 @@ pub struct PeerNetwork {
 
     /// Shared read-only network metadata snapshot published for RPC handlers.
     rpc_network_snapshot: RpcNetworkSnapshotHandle,
+
+    /// Waker registered on `self.network` so an external `RpcServer` write lane can
+    /// immediately wake the P2P poll loop when it has a message to relay.
+    http_relay_waker: Option<(usize, mio::SetReadiness)>,
+    /// Bounded channel receiving accepted P2P messages from an external `RpcServer`.
+    http_relay_rx: Option<Receiver<StacksMessageType>>,
 }
 
 impl PeerNetwork {
@@ -884,6 +891,9 @@ impl PeerNetwork {
             highest_stacks_neighbor: None,
 
             rpc_network_snapshot: RpcNetworkSnapshotHandle::new(initial_snapshot),
+
+            http_relay_waker: None,
+            http_relay_rx: None,
         };
 
         network.init_block_downloader();
@@ -1034,6 +1044,89 @@ impl PeerNetwork {
             "BUG: cannot replace the transport of a bound network"
         );
         self.transport = transport;
+    }
+
+    /// Bind only the P2P transport (leaving `rpc_bind` free for a dedicated multi-threaded
+    /// `RpcServer`), while keeping an outbound-only HTTP client group on `self.network` so
+    /// P2P downloaders and neighbor RPC clients continue operating unchanged.
+    #[cfg_attr(test, mutants::skip)]
+    pub fn bind_p2p_only(&mut self, my_addr: &SocketAddr) -> Result<(), net_error> {
+        let mut net = NetworkState::new(self.connection_opts.max_sockets)?;
+
+        let bound_p2p_addr = self.transport.bind(&mut net, my_addr)?;
+        let http_client_handle = net.register_client_group()?;
+
+        debug!(
+            "{:?}: bound on p2p {:?} (HTTP client-only group {})",
+            &self.local_peer, bound_p2p_addr, http_client_handle
+        );
+
+        self.network = Some(net);
+        self.http_network_handle = http_client_handle;
+
+        let zero_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0);
+        PeerNetwork::with_http(self, |_, ref mut http| {
+            http.set_server_handle(http_client_handle, zero_addr);
+        });
+
+        self.bind_nk = NeighborKey {
+            network_id: self.local_peer.network_id,
+            peer_version: self.peer_version,
+            addrbytes: PeerAddress::from_socketaddr(&bound_p2p_addr),
+            port: bound_p2p_addr.port(),
+        };
+
+        Ok(())
+    }
+
+    /// Call `bind_p2p_only()` only if not already bound.
+    #[cfg_attr(test, mutants::skip)]
+    pub fn try_bind_p2p_only(&mut self, my_addr: &SocketAddr) -> Result<bool, net_error> {
+        if self.network.is_some() {
+            return Ok(false);
+        }
+        self.bind_p2p_only(my_addr).map(|()| true)
+    }
+
+    /// Attach (or replace) the bounded channel + `mio::SetReadiness` waker used by an
+    /// external `RpcServer` write lane to forward accepted P2P messages (transactions,
+    /// blocks, microblocks, StackerDB chunks) into `PeerNetwork::run()`.
+    ///
+    /// Must be called after `bind()` or `bind_p2p_only()`. Safe to call again across a
+    /// Neon -> Nakamoto handoff: reuses the existing waker registration and installs a
+    /// fresh channel.
+    pub fn attach_http_relay(&mut self, capacity: usize) -> Result<RpcRelaySender, net_error> {
+        let set_readiness = if let Some((_, ref waker)) = self.http_relay_waker {
+            waker.clone()
+        } else {
+            let Some(ref mut net) = self.network else {
+                return Err(net_error::NotConnected);
+            };
+            let (event_id, waker) = net.register_waker()?;
+            self.http_relay_waker = Some((event_id, waker.clone()));
+            waker
+        };
+
+        let (tx, rx) = sync_channel(capacity.max(1));
+        self.http_relay_rx = Some(rx);
+        Ok(RpcRelaySender::new(tx, Some(set_readiness)))
+    }
+
+    /// Drain any P2P messages relayed from an external `RpcServer` write lane.
+    fn drain_http_relay_messages(&mut self) -> Vec<StacksMessageType> {
+        // Reset readiness BEFORE draining so concurrent sends during drain cannot lose a wakeup.
+        if let Some((_, ref waker)) = self.http_relay_waker {
+            if let Err(e) = waker.set_readiness(mio::Ready::empty()) {
+                warn!("Failed to reset HTTP relay waker readiness: {e:?}");
+            }
+        }
+        let mut msgs = vec![];
+        if let Some(ref rx) = self.http_relay_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        msgs
     }
 
     /// Call `bind()` only if not already bound
@@ -5809,6 +5902,11 @@ impl PeerNetwork {
             Ok(())
         })
         .expect("FATAL: with_network_state should be infallable (not connected)");
+
+        let external_rpc_relay_msgs = self.drain_http_relay_messages();
+        if !external_rpc_relay_msgs.is_empty() {
+            network_result.consume_http_uploads(external_rpc_relay_msgs);
+        }
 
         let burnchain_height = indexer
             .get_burnchain_headers_height()

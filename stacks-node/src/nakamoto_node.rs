@@ -29,7 +29,7 @@ use stacks::monitoring::update_active_miners_count_gauge;
 use stacks::net::atlas::AtlasConfig;
 use stacks::net::relay::Relayer;
 use stacks::net::stackerdb::StackerDBs;
-use stacks::net::Error as NetError;
+use stacks::net::{Error as NetError, RpcServerHandle, DEFAULT_RPC_RELAY_CHANNEL_CAPACITY};
 use stacks::util_lib::db::Error as DBError;
 use stacks_common::types::chainstate::SortitionId;
 use stacks_common::types::StacksEpochId;
@@ -37,6 +37,7 @@ use stacks_common::types::StacksEpochId;
 use super::{Config, EventDispatcher, Keychain};
 use crate::burnchains::Error as BurnchainsError;
 use crate::neon_node::{LeaderKeyRegistrationState, StacksNode as NeonNode};
+use crate::rpc_server::spawn_node_rpc_server;
 use crate::run_loop::boot_nakamoto::Neon2NakaData;
 use crate::run_loop::nakamoto::{Globals, RunLoop};
 use crate::run_loop::RegisteredKey;
@@ -75,6 +76,8 @@ pub struct StacksNode {
     pub p2p_thread_handle: JoinHandle<()>,
     /// handle to the relayer thread
     pub relayer_thread_handle: JoinHandle<()>,
+    /// handle to the dedicated multi-threaded HTTP RPC server
+    pub rpc_server_handle: RpcServerHandle,
 }
 
 /// Types of errors that can arise during Nakamoto StacksNode operation
@@ -264,7 +267,29 @@ impl StacksNode {
             .port();
 
         let p2p_event_dispatcher = runloop.get_event_dispatcher();
-        let p2p_thread = PeerThread::new(runloop, p2p_net);
+        let rpc_event_dispatcher = p2p_event_dispatcher.clone();
+        let mut p2p_thread = PeerThread::new(runloop, p2p_net);
+        let rpc_relay_sender = p2p_thread.attach_http_relay(DEFAULT_RPC_RELAY_CHANNEL_CAPACITY);
+        let rpc_snapshot_handle = p2p_thread.rpc_snapshot_handle();
+        let rpc_proposal_thread = p2p_thread.proposal_thread_tracker();
+        let rpc_connection_opts = p2p_thread.connection_opts();
+        let rpc_mempool_path = p2p_thread.mempool_path();
+
+        let rpc_server_handle = spawn_node_rpc_server(
+            &config,
+            runloop.get_burnchain().pox_constants,
+            atlas_config.clone(),
+            rpc_connection_opts,
+            rpc_mempool_path,
+            rpc_snapshot_handle,
+            rpc_proposal_thread,
+            rpc_relay_sender,
+            rpc_event_dispatcher,
+            Some(globals.coord_comms.clone()),
+            globals.should_keep_running.clone(),
+            None,
+        );
+
         let p2p_thread_handle = thread::Builder::new()
             .stack_size(BLOCK_PROCESSOR_STACK_SIZE)
             .name(format!("p2p:({p2p_port},{rpc_port})"))
@@ -282,6 +307,7 @@ impl StacksNode {
             is_miner,
             p2p_thread_handle,
             relayer_thread_handle,
+            rpc_server_handle,
         }
     }
 
@@ -393,6 +419,7 @@ impl StacksNode {
 
     /// Join all inner threads
     pub fn join(self) {
+        self.rpc_server_handle.shutdown_and_join();
         self.relayer_thread_handle.join().unwrap();
         self.p2p_thread_handle.join().unwrap();
     }
