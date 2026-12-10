@@ -45,7 +45,7 @@ use crate::net::http::{
 use crate::net::httpcore::{
     HttpRequestContentsExtensions as _, RPCRequestHandler, StacksHttpResponse,
 };
-use crate::net::{Error as NetError, StacksHttpRequest, StacksNodeState, TipRequest};
+use crate::net::{Error as NetError, ReadOnlyNodeState, StacksHttpRequest, TipRequest};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RPCTransactionSimulateBody {
@@ -390,11 +390,11 @@ impl RPCRequestHandler for RPCTransactionSimulateRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let tx = self
             .transaction

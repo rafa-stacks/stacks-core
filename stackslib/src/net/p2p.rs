@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,9 @@ use crate::net::mempool::MempoolSync;
 use crate::net::neighbors::*;
 use crate::net::poll::{NetworkPollState, NetworkState};
 use crate::net::relay::{RelayerStats, *};
+use crate::net::rpc_state::{
+    ActivePeerSnapshot, ProposalThreadTracker, RpcNetworkSnapshot, RpcNetworkSnapshotHandle,
+};
 use crate::net::server::*;
 use crate::net::stackerdb::{StackerDBConfig, StackerDBSync, StackerDBTx, StackerDBs};
 use crate::net::transport::{LentStream, PeerTransport, TcpTransport, TransportEvents};
@@ -679,12 +683,15 @@ pub struct PeerNetwork {
     #[cfg(test)]
     pub(crate) test_inbound_deadline_passed: bool,
 
-    /// Thread handle for the async block proposal endpoint.
-    block_proposal_thread: Option<JoinHandle<()>>,
+    /// Shared thread handle tracker for the async block proposal endpoint.
+    pub(crate) block_proposal_thread: ProposalThreadTracker,
 
     /// Address and height of the neighbor that reported the highest Stacks block height
     /// via RPC responses
     pub highest_stacks_neighbor: Option<(SocketAddr, u64)>,
+
+    /// Shared read-only network metadata snapshot published for RPC handlers.
+    rpc_network_snapshot: RpcNetworkSnapshotHandle,
 }
 
 impl PeerNetwork {
@@ -731,6 +738,42 @@ impl PeerNetwork {
             stacker_db_sync_map.insert(contract_id.clone(), stacker_db_sync);
         }
 
+        let initial_burnchain_tip = BlockSnapshot::initial(
+            first_block_height,
+            &first_burn_header_hash,
+            first_burn_header_ts as u64,
+        );
+        let initial_bind_nk = NeighborKey {
+            network_id: 0,
+            peer_version: 0,
+            addrbytes: PeerAddress([0u8; 16]),
+            port: 0,
+        };
+        let initial_epoch = epochs
+            .epoch_at_height(chain_view.burn_block_height)
+            .or_else(|| epochs.first().cloned());
+        let initial_snapshot = RpcNetworkSnapshot {
+            stacks_tip: StacksTipInfo::empty(),
+            parent_stacks_tip: StacksTipInfo::empty(),
+            tenure_start_block_id: StacksBlockId([0x00; 32]),
+            burnchain_tip: initial_burnchain_tip.clone(),
+            chain_view: chain_view.clone(),
+            chain_view_stable_consensus_hash: ConsensusHash([0u8; 20]),
+            last_anchor_block_hash: BlockHeaderHash([0x00; 32]),
+            last_anchor_block_txid: Txid([0x00; 32]),
+            local_peer: local_peer.clone(),
+            bound_neighbor_key: initial_bind_nk.clone(),
+            peer_version,
+            burnchain: Arc::new(burnchain.clone()),
+            connection_opts: Arc::new(connection_opts.clone()),
+            current_epoch: initial_epoch,
+            current_reward_sets: BTreeMap::new(),
+            stacker_db_configs: stacker_db_configs.clone(),
+            highest_stacks_neighbor: None,
+            active_peers: vec![],
+            ibd: false,
+        };
+
         let mut network = PeerNetwork {
             peer_version,
             epochs,
@@ -740,11 +783,7 @@ impl PeerNetwork {
             chain_view_stable_consensus_hash: ConsensusHash([0u8; 20]),
             last_anchor_block_hash: BlockHeaderHash([0x00; 32]),
             last_anchor_block_txid: Txid([0x00; 32]),
-            burnchain_tip: BlockSnapshot::initial(
-                first_block_height,
-                &first_burn_header_hash,
-                first_burn_header_ts as u64,
-            ),
+            burnchain_tip: initial_burnchain_tip,
             stacks_tip: StacksTipInfo::empty(),
             parent_stacks_tip: StacksTipInfo::empty(),
             tenure_start_block_id: StacksBlockId([0x00; 32]),
@@ -807,12 +846,7 @@ impl PeerNetwork {
             prune_inbound_counts: HashMap::new(),
 
             http: Some(http),
-            bind_nk: NeighborKey {
-                network_id: 0,
-                peer_version: 0,
-                addrbytes: PeerAddress([0u8; 16]),
-                port: 0,
-            },
+            bind_nk: initial_bind_nk,
 
             public_ip_learned: pub_ip_learned,
             public_ip_requested_at: 0,
@@ -845,9 +879,11 @@ impl PeerNetwork {
             #[cfg(test)]
             test_inbound_deadline_passed: false,
 
-            block_proposal_thread: None,
+            block_proposal_thread: ProposalThreadTracker::new(),
 
             highest_stacks_neighbor: None,
+
+            rpc_network_snapshot: RpcNetworkSnapshotHandle::new(initial_snapshot),
         };
 
         network.init_block_downloader();
@@ -857,20 +893,73 @@ impl PeerNetwork {
     }
 
     pub fn set_proposal_thread(&mut self, thread: JoinHandle<()>) {
-        self.block_proposal_thread = Some(thread);
+        self.block_proposal_thread.set(thread);
     }
 
     pub fn is_proposal_thread_running(&mut self) -> bool {
-        let Some(block_proposal_thread) = self.block_proposal_thread.take() else {
-            // if block_proposal_thread is None, then no proposal thread is running
-            return false;
-        };
-        if block_proposal_thread.is_finished() {
-            false
-        } else {
-            self.block_proposal_thread = Some(block_proposal_thread);
-            true
+        self.block_proposal_thread.is_running()
+    }
+
+    /// Return a cloned handle to the shared `/v2/block_proposal` validation thread tracker.
+    pub fn proposal_thread_tracker(&self) -> ProposalThreadTracker {
+        self.block_proposal_thread.clone()
+    }
+
+    /// Return a cloned handle to the shared `RpcNetworkSnapshot` published by `PeerNetwork`.
+    pub fn rpc_snapshot_handle(&self) -> RpcNetworkSnapshotHandle {
+        self.rpc_network_snapshot.clone()
+    }
+
+    /// Build a fresh `RpcNetworkSnapshot` reflecting this `PeerNetwork`'s current state.
+    pub fn build_rpc_snapshot(&self, ibd: bool) -> RpcNetworkSnapshot {
+        let active_peers = self
+            .peers
+            .values()
+            .map(|convo| {
+                let naddr = convo.to_neighbor_address();
+                ActivePeerSnapshot {
+                    neighbor_key: convo.to_neighbor_key(),
+                    public_key_hash: naddr.public_key_hash,
+                    authenticated: convo.is_authenticated(),
+                    stackerdb_contract_ids: convo.get_stackerdb_contract_ids().to_vec(),
+                    instantiated: convo.instantiated(),
+                    outbound: convo.is_outbound(),
+                }
+            })
+            .collect();
+
+        let current_epoch = self
+            .epochs
+            .epoch_at_height(self.chain_view.burn_block_height)
+            .or_else(|| self.epochs.first().cloned());
+
+        RpcNetworkSnapshot {
+            stacks_tip: self.stacks_tip.clone(),
+            parent_stacks_tip: self.parent_stacks_tip.clone(),
+            tenure_start_block_id: self.tenure_start_block_id.clone(),
+            burnchain_tip: self.burnchain_tip.clone(),
+            chain_view: self.chain_view.clone(),
+            chain_view_stable_consensus_hash: self.chain_view_stable_consensus_hash.clone(),
+            last_anchor_block_hash: self.last_anchor_block_hash.clone(),
+            last_anchor_block_txid: self.last_anchor_block_txid.clone(),
+            local_peer: self.local_peer.clone(),
+            bound_neighbor_key: self.bind_nk.clone(),
+            peer_version: self.peer_version,
+            burnchain: Arc::new(self.burnchain.clone()),
+            connection_opts: Arc::new(self.connection_opts.clone()),
+            current_epoch,
+            current_reward_sets: self.current_reward_sets.clone(),
+            stacker_db_configs: self.stacker_db_configs.clone(),
+            highest_stacks_neighbor: self.highest_stacks_neighbor,
+            active_peers,
+            ibd,
         }
+    }
+
+    /// Publish an updated `RpcNetworkSnapshot` for concurrent RPC workers and return the stored `Arc`.
+    pub fn publish_rpc_snapshot(&self, ibd: bool) -> Arc<RpcNetworkSnapshot> {
+        self.rpc_network_snapshot
+            .store(self.build_rpc_snapshot(ibd))
     }
 
     /// Get the current epoch
@@ -5701,15 +5790,17 @@ impl PeerNetwork {
         })
         .expect("FATAL: with_attachments_downloader should be infallable (not connected)");
 
+        let rpc_snapshot = self.publish_rpc_snapshot(ibd);
+
         PeerNetwork::with_network_state(self, |ref mut network, ref mut network_state| {
             let http_stacks_msgs = PeerNetwork::with_http(network, |ref mut net, ref mut http| {
-                let mut node_state = StacksNodeState::new(
+                let mut node_state = StacksNodeState::new_with_snapshot(
                     net,
+                    rpc_snapshot,
                     sortdb,
                     chainstate,
                     mempool,
                     handler_args,
-                    ibd,
                     txindex,
                 );
                 http.run(network_state, &mut node_state, http_poll_state)
@@ -5736,6 +5827,9 @@ impl PeerNetwork {
             ibd,
             p2p_events,
         );
+
+        // Publish updated neighbor / tip / StackerDB metadata after P2P dispatch
+        self.publish_rpc_snapshot(ibd);
 
         self.log_neighbors();
         debug!("<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< End Network Dispatch <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<");

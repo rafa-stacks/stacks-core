@@ -44,7 +44,7 @@ use crate::net::httpcore::{
     HttpRequestContentsExtensions as _, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse,
 };
 use crate::net::p2p::CurrentRewardSet;
-use crate::net::{Error as NetError, StacksNodeState, TipRequest};
+use crate::net::{Error as NetError, ReadOnlyNodeState, TipRequest};
 use crate::util_lib::boot::boot_code_id;
 use crate::util_lib::db::Error as DBError;
 
@@ -638,11 +638,11 @@ impl RPCRequestHandler for RPCPoxInfoRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let tip = match node.load_stacks_chain_tip(&preamble, &contents) {
             Ok(tip) => tip,

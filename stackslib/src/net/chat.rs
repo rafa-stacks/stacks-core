@@ -622,6 +622,11 @@ impl ConversationP2P {
         get_epoch_time_secs().saturating_sub(self.instantiated)
     }
 
+    /// Epoch timestamp (seconds) when this P2P conversation was instantiated.
+    pub fn instantiated(&self) -> u64 {
+        self.instantiated
+    }
+
     pub fn set_public_key(&mut self, pubkey_opt: Option<Secp256k1PublicKey>) {
         self.connection.set_public_key(pubkey_opt);
     }

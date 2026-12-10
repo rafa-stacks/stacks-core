@@ -27,7 +27,7 @@ use crate::net::http::{
     HttpResponseContents, HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, NeighborAddress, StacksNodeState};
+use crate::net::{Error as NetError, NeighborAddress, ReadOnlyNodeState};
 
 /// Largest number of replicas returned
 pub const MAX_LIST_REPLICAS: usize = 64;
@@ -92,36 +92,34 @@ impl RPCRequestHandler for RPCListStackerDBReplicasRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let contract_identifier = self
             .contract_identifier
             .take()
             .ok_or(NetError::SendError("`contract_identifier` not set".into()))?;
 
-        let (replicas_resp, local_peer, allow_private) =
-            node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
-                let replicas_resp = PeerDB::find_stacker_db_replicas(
-                    network.peerdb_conn(),
-                    network.bound_neighbor_key().network_id,
-                    &contract_identifier,
-                    get_epoch_time_secs().saturating_sub(network.get_connection_opts().max_neighbor_age),
-                    MAX_LIST_REPLICAS
-                )
-                .map_err(|e| {
-                    warn!("Failed to find stackerdb replicas"; "contract_id" => %contract_identifier, "error" => %e);
-                    StacksHttpResponse::new_error(
-                        &preamble,
-                        &HttpServerError::new("Unable to list replicas of StackerDB".to_string())
-                    )
-                });
-                let local_peer_resp = network.get_local_peer().clone();
-                (replicas_resp, local_peer_resp, network.get_connection_opts().private_neighbors)
-            });
+        let network = node.network();
+        let replicas_resp = PeerDB::find_stacker_db_replicas(
+            node.peerdb_conn(),
+            network.bound_neighbor_key().network_id,
+            &contract_identifier,
+            get_epoch_time_secs().saturating_sub(network.get_connection_opts().max_neighbor_age),
+            MAX_LIST_REPLICAS,
+        )
+        .map_err(|e| {
+            warn!("Failed to find stackerdb replicas"; "contract_id" => %contract_identifier, "error" => %e);
+            StacksHttpResponse::new_error(
+                &preamble,
+                &HttpServerError::new("Unable to list replicas of StackerDB".to_string()),
+            )
+        });
+        let local_peer = network.get_local_peer().clone();
+        let allow_private = network.get_connection_opts().private_neighbors;
 
         let mut naddrs = match replicas_resp {
             Ok(neighbors) => neighbors

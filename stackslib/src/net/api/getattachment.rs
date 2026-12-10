@@ -24,7 +24,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct RPCGetAttachmentRequestHandler {
@@ -90,33 +90,28 @@ impl RPCRequestHandler for RPCGetAttachmentRequestHandler {
         self.attachment_hash = None;
     }
 
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let attachment_hash = self
             .attachment_hash
             .take()
             .ok_or(NetError::SendError("Missing `attachment_hash`".into()))?;
 
-        let attachment_res = node.with_node_state(
-            |network, _sortdb, _chainstate, _mempool, _rpc_args| match network
-                .get_atlasdb()
-                .find_attachment(&attachment_hash)
-            {
-                Ok(Some(attachment)) => Ok(GetAttachmentResponse { attachment }),
-                _ => {
-                    let msg = "Unable to find attachment".to_string();
-                    warn!("{msg}");
-                    Err(StacksHttpResponse::new_error(
-                        &preamble,
-                        &HttpNotFound::new(msg),
-                    ))
-                }
-            },
-        );
+        let attachment_res = match node.atlasdb().find_attachment(&attachment_hash) {
+            Ok(Some(attachment)) => Ok(GetAttachmentResponse { attachment }),
+            _ => {
+                let msg = "Unable to find attachment".to_string();
+                warn!("{msg}");
+                Err(StacksHttpResponse::new_error(
+                    &preamble,
+                    &HttpNotFound::new(msg),
+                ))
+            }
+        };
         let attachment = match attachment_res {
             Ok(attachment) => attachment,
             Err(response) => {

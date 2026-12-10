@@ -52,6 +52,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::p2p::PeerNetwork;
+use crate::net::rpc_state::ReadOnlyNodeState;
 use crate::net::server::HttpPeer;
 use crate::net::{
     CompletedPayload, Error as NetError, MessageSequence, ProtocolFamily, StacksNodeState,
@@ -510,17 +511,47 @@ impl Clone for Box<dyn RPCRequestHandler> {
 }
 
 /// Trait that every HTTP round-trip request type must implement.
-pub trait RPCRequestHandler: HttpRequest + HttpResponse + RPCRequestHandlerClone {
+pub trait RPCRequestHandler: HttpRequest + HttpResponse + RPCRequestHandlerClone + Send {
     /// Reset the RPC handler.  This clears any internal state this handler stored between calls to
     /// `try_handle_request()`
     fn restart(&mut self);
-    /// Instantiate the HTTP response headers and body from a request
+
+    /// Returns `true` if this handler only reads state and can execute concurrently on a
+    /// read-only RPC worker thread. Write/mutating handlers override this to `false`.
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    /// Instantiate the HTTP response headers and body from a read-only request using only
+    /// read-only storage and an immutable `RpcNetworkSnapshot`.
+    ///
+    /// Read-only handlers (`is_read_only() == true`) implement this method; write-only
+    /// handlers leave this default implementation which returns an error if mistakenly
+    /// invoked on the read-only path.
+    fn try_handle_request_readonly(
+        &mut self,
+        _request_preamble: HttpRequestPreamble,
+        _request_body: HttpRequestContents,
+        _state: &mut ReadOnlyNodeState,
+    ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
+        Err(NetError::SendError(
+            "Write RPC handler invoked on read-only node state".into(),
+        ))
+    }
+
+    /// Instantiate the HTTP response headers and body from a request.
+    ///
+    /// By default, delegates to `try_handle_request_readonly` via `state.as_read_only()`.
+    /// Write/mutating handlers (`is_read_only() == false`) override this method.
     fn try_handle_request(
         &mut self,
         request_preamble: HttpRequestPreamble,
         request_body: HttpRequestContents,
         state: &mut StacksNodeState,
-    ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError>;
+    ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
+        let mut ro_state = state.as_read_only();
+        self.try_handle_request_readonly(request_preamble, request_body, &mut ro_state)
+    }
 
     /// Helper to get the canonical sortition tip
     fn get_canonical_burn_chain_tip(
@@ -1358,6 +1389,60 @@ impl StacksHttp {
         Ok(response)
     }
 
+    /// Resolve the handler for a parsed `StacksHttpRequest`, clone it (preserving parsed
+    /// path/body state), and reset the local handler slot so this connection can parse
+    /// subsequent requests while the cloned handler runs on a worker thread.
+    ///
+    /// Returns `Ok(handler)` on route match, or `Err(error_response_result)` for 404/405
+    /// or path-decoding errors.
+    pub fn try_take_request_handler(
+        &mut self,
+        request: &StacksHttpRequest,
+    ) -> Result<
+        Box<dyn RPCRequestHandler>,
+        Result<(HttpResponsePreamble, HttpResponseContents), NetError>,
+    > {
+        let (decoded_path, _) = match decode_request_path(&request.preamble().path_and_query_str) {
+            Ok(decoded) => decoded,
+            Err(e) => return Err(Err(e)),
+        };
+        let Some(response_handler_index) = request
+            .response_handler_index
+            .or_else(|| self.find_response_handler(&request.preamble().verb, &decoded_path))
+        else {
+            let allowed_methods = self.find_allowed_methods(&decoded_path);
+            if !allowed_methods.is_empty() {
+                let error = HttpMethodNotAllowed::with_allowed_methods(
+                    allowed_methods.into_iter().map(String::from).collect(),
+                );
+                let allowed_str = error.get_allowed_methods().join(", ");
+                return Err(StacksHttpResponse::new_error_with_headers(
+                    &request.preamble,
+                    &error,
+                    vec![("Allow".to_string(), allowed_str)],
+                )
+                .try_into_contents());
+            }
+            return Err(StacksHttpResponse::new_error(
+                &request.preamble,
+                &HttpNotFound::new(format!(
+                    "No such API endpoint '{} {}'",
+                    &request.preamble().verb,
+                    &decoded_path
+                )),
+            )
+            .try_into_contents());
+        };
+
+        let request_handler = self
+            .request_handlers
+            .get_mut(response_handler_index)
+            .expect("FATAL: request points to a nonexistent handler");
+        let cloned = request_handler.clone();
+        request_handler.restart();
+        Ok(cloned)
+    }
+
     /// Handle an HTTP request by generating an HTTP response.
     /// Returns Ok((preamble, contents)) on success.  Note that this could be an HTTP error
     /// message.
@@ -1426,6 +1511,16 @@ impl StacksHttp {
     #[cfg(test)]
     pub fn num_pending(&self) -> usize {
         self.reply.as_ref().map(|_| 1).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn iter_route_handlers(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &dyn RPCRequestHandler)> {
+        self.routes
+            .iter()
+            .zip(self.request_handlers.iter())
+            .map(|(route, handler)| (route.verb, handler.as_ref()))
     }
 
     /// Set up the pending response

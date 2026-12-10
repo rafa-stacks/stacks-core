@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::{error, fmt, io};
 
 use clarity::vm::errors::{ClarityTypeError, VmExecutionError};
@@ -52,14 +53,13 @@ use crate::clarity_vm::clarity::ClarityError;
 use crate::core::mempool::*;
 use crate::cost_estimates::metrics::CostMetric;
 use crate::cost_estimates::{CostEstimator, FeeEstimator};
-use crate::net::atlas::{Attachment, AttachmentInstance};
-use crate::net::http::error::{HttpNotFound, HttpServerError};
+use crate::net::atlas::{AtlasDB, Attachment, AttachmentInstance};
+use crate::net::http::error::HttpServerError;
 use crate::net::http::{Error as HttpErr, HttpRequestContents, HttpRequestPreamble};
-use crate::net::httpcore::{
-    HttpRequestContentsExtensions as _, StacksHttp, StacksHttpRequest, StacksHttpResponse,
-    TipRequest,
-};
+use crate::net::httpcore::{StacksHttp, StacksHttpRequest, StacksHttpResponse, TipRequest};
 use crate::net::p2p::{PeerNetwork, PendingMessages};
+use crate::net::rpc_state::load_stacks_chain_tip_inner;
+use crate::net::stackerdb::{StackerDBTx, StackerDBs};
 use crate::util_lib::db::{DBConn, Error as db_error};
 use crate::util_lib::strings::UrlString;
 
@@ -102,6 +102,7 @@ pub mod poll;
 pub mod prune;
 pub mod relay;
 pub mod rpc;
+pub mod rpc_state;
 pub mod server;
 pub mod stackerdb;
 /// Abstracts the transport under the p2p network (accepting, opening, and moving bytes over
@@ -110,6 +111,11 @@ pub mod transport;
 pub mod unsolicited;
 
 pub use crate::net::neighbors::{NeighborComms, PeerNetworkComms};
+pub use crate::net::rpc_state::{
+    ActivePeerSnapshot, ProposalThreadTracker, ReadOnlyNodeState, ReadOnlyRPCHandlerArgs,
+    ReadOnlyRpcContext, ReadOnlyRpcContextPaths, RpcNetworkSnapshot, RpcNetworkSnapshotHandle,
+    RpcRelaySender, WriteRpcContext,
+};
 use crate::net::stackerdb::{StackerDBConfig, StackerDBSyncResult};
 
 #[cfg(test)]
@@ -643,23 +649,35 @@ impl RPCHandlerArgs<'_> {
     }
 }
 
-/// Wrapper around Stacks chainstate data that an HTTP request handler might need
+/// Wrapper around Stacks node state passed to write-capable HTTP RPC handlers and
+/// inline `HttpPeer` execution.
+///
+/// Decoupled from `&mut PeerNetwork`: network metadata comes from an immutable
+/// `RpcNetworkSnapshot`, while mutable DB handles (`StacksChainState`, `MemPoolDB`,
+/// `AtlasDB`, `StackerDBs`) and `ProposalThreadTracker` are borrowed directly so this
+/// struct can be constructed either from `WriteRpcContext` (no `PeerNetwork`) or from
+/// `PeerNetwork` in inline/test mode.
 pub struct StacksNodeState<'a> {
-    inner_network: Option<&'a mut PeerNetwork>,
-    inner_sortdb: Option<&'a SortitionDB>,
-    inner_chainstate: Option<&'a mut StacksChainState>,
-    inner_mempool: Option<&'a mut MemPoolDB>,
-    inner_rpc_args: Option<&'a RPCHandlerArgs<'a>>,
+    snapshot: Arc<RpcNetworkSnapshot>,
+    sortdb: &'a SortitionDB,
+    chainstate: &'a mut StacksChainState,
+    mempool: &'a mut MemPoolDB,
+    peerdb_conn: &'a DBConn,
+    atlasdb: &'a mut AtlasDB,
+    stackerdbs: &'a mut StackerDBs,
+    proposal_thread: &'a ProposalThreadTracker,
+    highest_stacks_neighbor: Option<&'a mut Option<(SocketAddr, u64)>>,
+    rpc_args: &'a RPCHandlerArgs<'a>,
     relay_message: Option<StacksMessageType>,
     /// TCP peer address of the HTTP conversation currently being handled, if any.
     http_peer_addr: Option<SocketAddr>,
-    /// Are we in Initial Block Download (IBD) phase?
-    ibd: bool,
     /// Are we indexing transactions?
     txindex: bool,
 }
 
 impl<'a> StacksNodeState<'a> {
+    /// Construct a `StacksNodeState` from a `PeerNetwork` (building a fresh snapshot).
+    /// Used by inline execution and unit tests.
     pub fn new(
         inner_network: &'a mut PeerNetwork,
         inner_sortdb: &'a SortitionDB,
@@ -669,64 +687,159 @@ impl<'a> StacksNodeState<'a> {
         ibd: bool,
         txindex: bool,
     ) -> StacksNodeState<'a> {
+        let snapshot = Arc::new(inner_network.build_rpc_snapshot(ibd));
+        Self::new_with_snapshot(
+            inner_network,
+            snapshot,
+            inner_sortdb,
+            inner_chainstate,
+            inner_mempool,
+            inner_rpc_args,
+            txindex,
+        )
+    }
+
+    /// Construct a `StacksNodeState` from a `PeerNetwork` reusing a pre-built snapshot.
+    pub fn new_with_snapshot(
+        inner_network: &'a mut PeerNetwork,
+        snapshot: Arc<RpcNetworkSnapshot>,
+        inner_sortdb: &'a SortitionDB,
+        inner_chainstate: &'a mut StacksChainState,
+        inner_mempool: &'a mut MemPoolDB,
+        inner_rpc_args: &'a RPCHandlerArgs<'a>,
+        txindex: bool,
+    ) -> StacksNodeState<'a> {
         StacksNodeState {
-            inner_network: Some(inner_network),
-            inner_sortdb: Some(inner_sortdb),
-            inner_chainstate: Some(inner_chainstate),
-            inner_mempool: Some(inner_mempool),
-            inner_rpc_args: Some(inner_rpc_args),
+            snapshot,
+            sortdb: inner_sortdb,
+            chainstate: inner_chainstate,
+            mempool: inner_mempool,
+            peerdb_conn: inner_network.peerdb.conn(),
+            atlasdb: &mut inner_network.atlasdb,
+            stackerdbs: &mut inner_network.stackerdbs,
+            proposal_thread: &inner_network.block_proposal_thread,
+            highest_stacks_neighbor: Some(&mut inner_network.highest_stacks_neighbor),
+            rpc_args: inner_rpc_args,
             relay_message: None,
             http_peer_addr: None,
-            ibd,
             txindex,
         }
     }
 
-    /// Run func() with the inner state
+    /// Construct a `StacksNodeState` directly from decoupled write-lane handles
+    /// without borrowing `PeerNetwork`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_write_parts(
+        snapshot: Arc<RpcNetworkSnapshot>,
+        sortdb: &'a SortitionDB,
+        chainstate: &'a mut StacksChainState,
+        mempool: &'a mut MemPoolDB,
+        peerdb_conn: &'a DBConn,
+        atlasdb: &'a mut AtlasDB,
+        stackerdbs: &'a mut StackerDBs,
+        proposal_thread: &'a ProposalThreadTracker,
+        rpc_args: &'a RPCHandlerArgs<'a>,
+        txindex: bool,
+    ) -> StacksNodeState<'a> {
+        StacksNodeState {
+            snapshot,
+            sortdb,
+            chainstate,
+            mempool,
+            peerdb_conn,
+            atlasdb,
+            stackerdbs,
+            proposal_thread,
+            highest_stacks_neighbor: None,
+            rpc_args,
+            relay_message: None,
+            http_peer_addr: None,
+            txindex,
+        }
+    }
+
+    /// Borrow a strictly read-only view of this node state for executing read-only handlers.
+    pub fn as_read_only(&mut self) -> ReadOnlyNodeState<'_> {
+        ReadOnlyNodeState::new(
+            &self.snapshot,
+            self.sortdb,
+            self.chainstate,
+            self.mempool.as_read_only(),
+            self.peerdb_conn,
+            self.atlasdb,
+            self.stackerdbs,
+            ReadOnlyRPCHandlerArgs::from(self.rpc_args),
+            self.http_peer_addr,
+            self.txindex,
+        )
+    }
+
+    /// Run `func()` with the decoupled write-lane node state components.
     pub fn with_node_state<F, R>(&mut self, func: F) -> R
     where
         F: FnOnce(
-            &mut PeerNetwork,
+            &RpcNetworkSnapshot,
             &SortitionDB,
             &mut StacksChainState,
             &mut MemPoolDB,
             &RPCHandlerArgs<'a>,
         ) -> R,
     {
-        let network = self
-            .inner_network
-            .take()
-            .expect("FATAL: network not restored");
-        let sortdb = self
-            .inner_sortdb
-            .take()
-            .expect("FATAL: sortdb not restored");
-        let chainstate = self
-            .inner_chainstate
-            .take()
-            .expect("FATAL: chainstate not restored");
-        let mempool = self
-            .inner_mempool
-            .take()
-            .expect("FATAL: mempool not restored");
-        let rpc_args = self
-            .inner_rpc_args
-            .take()
-            .expect("FATAL: rpc args not restored");
-
-        let res = func(network, sortdb, chainstate, mempool, rpc_args);
-
-        self.inner_network = Some(network);
-        self.inner_sortdb = Some(sortdb);
-        self.inner_chainstate = Some(chainstate);
-        self.inner_mempool = Some(mempool);
-        self.inner_rpc_args = Some(rpc_args);
-
-        res
+        func(
+            &self.snapshot,
+            self.sortdb,
+            self.chainstate,
+            self.mempool,
+            self.rpc_args,
+        )
     }
 
-    pub fn canonical_stacks_tip_height(&mut self) -> u64 {
-        self.with_node_state(|network, _, _, _, _| network.stacks_tip.height)
+    /// Run `func()` with full write-lane access including `AtlasDB` (used by `POST /v2/transactions`).
+    pub fn with_tx_write_state<F, R>(&mut self, func: F) -> R
+    where
+        F: FnOnce(
+            &RpcNetworkSnapshot,
+            &SortitionDB,
+            &mut StacksChainState,
+            &mut MemPoolDB,
+            &mut AtlasDB,
+            &RPCHandlerArgs<'a>,
+        ) -> R,
+    {
+        func(
+            &self.snapshot,
+            self.sortdb,
+            self.chainstate,
+            self.mempool,
+            self.atlasdb,
+            self.rpc_args,
+        )
+    }
+
+    /// Begin a write transaction on a configured StackerDB contract (used by `POST /v2/stackerdb/...`).
+    pub fn stackerdbs_tx_begin(
+        &mut self,
+        stackerdb_contract_id: &QualifiedContractIdentifier,
+    ) -> Result<StackerDBTx<'_>, Error> {
+        if let Some(config) = self.snapshot.stacker_db_configs.get(stackerdb_contract_id) {
+            return self
+                .stackerdbs
+                .tx_begin(config.clone())
+                .map_err(Error::from);
+        }
+        Err(Error::NoSuchStackerDB(stackerdb_contract_id.clone()))
+    }
+
+    pub fn network(&self) -> &RpcNetworkSnapshot {
+        &self.snapshot
+    }
+
+    pub fn proposal_thread(&self) -> &ProposalThreadTracker {
+        self.proposal_thread
+    }
+
+    pub fn canonical_stacks_tip_height(&self) -> u64 {
+        self.snapshot.stacks_tip.height
     }
 
     pub fn set_relay_message(&mut self, msg: StacksMessageType) {
@@ -745,95 +858,13 @@ impl<'a> StacksNodeState<'a> {
         self.http_peer_addr
     }
 
-    /// Load up the canonical Stacks chain tip.  Note that this is subject to both burn chain block
-    /// Stacks block availability -- different nodes with different partial replicas of the Stacks chain state
-    /// will return different values here.
-    ///
-    /// # Warn
-    /// - There is a potential race condition. If this function is loading the latest unconfirmed
-    ///   tip, that tip may get invalidated by the time it is used in `maybe_read_only_clarity_tx`,
-    ///   which is used to load clarity state at a particular tip (which would lead to a 404 error).
-    ///   If this race condition occurs frequently, we can modify `maybe_read_only_clarity_tx` to
-    ///   re-load the unconfirmed chain tip. Refer to issue #2997.
-    ///
-    /// # Inputs
-    /// - `tip_req` is given by the HTTP request as the optional query parameter for the chain tip
-    ///   hash.  It will be UseLatestAnchoredTip if there was no parameter given. If it is set to
-    ///   `latest`, the parameter will be set to UseLatestUnconfirmedTip.
-    ///
-    /// Returns the requested chain tip on success.
-    /// If the chain tip could not be found, then it returns Err(HttpNotFound)
-    /// If there was an error querying the DB, then it returns Err(HttpServerError)
+    /// Load up the canonical Stacks chain tip.
     pub fn load_stacks_chain_tip(
         &mut self,
         preamble: &HttpRequestPreamble,
         contents: &HttpRequestContents,
     ) -> Result<StacksBlockId, StacksHttpResponse> {
-        self.with_node_state(|_network, sortdb, chainstate, _mempool, _rpc_args| {
-            let tip_req = contents.tip_request();
-            match tip_req {
-                TipRequest::UseLatestUnconfirmedTip => {
-                    let unconfirmed_chain_tip_opt = match &mut chainstate.unconfirmed_state {
-                        Some(unconfirmed_state) => {
-                            match unconfirmed_state.get_unconfirmed_state_if_exists() {
-                                Ok(res) => res,
-                                Err(msg) => {
-                                    return Err(StacksHttpResponse::new_error(
-                                        preamble,
-                                        &HttpNotFound::new(format!("No unconfirmed tip: {}", &msg)),
-                                    ));
-                                }
-                            }
-                        }
-                        None => None,
-                    };
-
-                    if let Some(unconfirmed_chain_tip) = unconfirmed_chain_tip_opt {
-                        Ok(unconfirmed_chain_tip)
-                    } else {
-                        match NakamotoChainState::get_canonical_block_header(
-                            chainstate.db(),
-                            sortdb,
-                        ) {
-                            Ok(Some(tip)) => Ok(StacksBlockId::new(
-                                &tip.consensus_hash,
-                                &tip.anchored_header.block_hash(),
-                            )),
-                            Ok(None) => Err(StacksHttpResponse::new_error(
-                                preamble,
-                                &HttpNotFound::new("No such confirmed tip".to_string()),
-                            )),
-                            Err(e) => Err(StacksHttpResponse::new_error(
-                                preamble,
-                                &HttpServerError::new(format!(
-                                    "Failed to load chain tip: {:?}",
-                                    &e
-                                )),
-                            )),
-                        }
-                    }
-                }
-                TipRequest::SpecificTip(tip) => Ok(tip.clone()),
-                TipRequest::UseLatestAnchoredTip => {
-                    match NakamotoChainState::get_canonical_block_header(chainstate.db(), sortdb) {
-                        Ok(Some(tip)) => Ok(StacksBlockId::new(
-                            &tip.consensus_hash,
-                            &tip.anchored_header.block_hash(),
-                        )),
-                        Ok(None) => Err(StacksHttpResponse::new_error(
-                            preamble,
-                            &HttpNotFound::new(
-                                "No stacks chain tip exists at this point in time.".to_string(),
-                            ),
-                        )),
-                        Err(e) => Err(StacksHttpResponse::new_error(
-                            preamble,
-                            &HttpServerError::new(format!("Failed to load chain tip: {:?}", &e)),
-                        )),
-                    }
-                }
-            }
-        })
+        load_stacks_chain_tip_inner(self.sortdb, self.chainstate, preamble, contents)
     }
 
     pub fn update_highest_stacks_neighbor(
@@ -841,19 +872,27 @@ impl<'a> StacksNodeState<'a> {
         new_address: &SocketAddr,
         new_height: Option<u64>,
     ) {
-        self.with_node_state(|network, _, _, _, _| {
-            if let Some(new_height) = new_height {
-                let current_height = network
-                    .highest_stacks_neighbor
-                    .as_ref()
-                    .map(|(_addr, height)| *height)
-                    .unwrap_or(0);
+        if let Some(new_height) = new_height {
+            let current_height = self
+                .highest_stacks_neighbor
+                .as_ref()
+                .and_then(|slot| slot.as_ref())
+                .map(|(_addr, height)| *height)
+                .unwrap_or_else(|| {
+                    self.snapshot
+                        .highest_stacks_neighbor
+                        .map(|(_addr, height)| height)
+                        .unwrap_or(0)
+                });
 
-                if new_height > current_height {
-                    network.highest_stacks_neighbor = Some((*new_address, new_height));
+            if new_height > current_height {
+                if let Some(ref mut slot) = self.highest_stacks_neighbor {
+                    **slot = Some((*new_address, new_height));
                 }
+                Arc::make_mut(&mut self.snapshot).highest_stacks_neighbor =
+                    Some((*new_address, new_height));
             }
-        });
+        }
     }
 }
 

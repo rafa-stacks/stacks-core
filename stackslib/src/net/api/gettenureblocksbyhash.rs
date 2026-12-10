@@ -28,7 +28,7 @@ use crate::net::http::{
     HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 /// Retrieve the block snapshot for a given burnchain block hash
 pub fn get_block_snapshot_by_burnchain_block_hash(
@@ -107,11 +107,11 @@ impl RPCRequestHandler for RPCNakamotoTenureBlocksByHashRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let burnchain_block_hash = self
             .burnchain_block_hash

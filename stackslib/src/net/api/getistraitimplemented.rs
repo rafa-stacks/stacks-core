@@ -31,7 +31,7 @@ use crate::net::httpcore::{
     request, HttpRequestContentsExtensions as _, RPCRequestHandler, StacksHttpRequest,
     StacksHttpResponse,
 };
-use crate::net::{Error as NetError, StacksNodeState, TipRequest};
+use crate::net::{Error as NetError, ReadOnlyNodeState, TipRequest};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetIsTraitImplementedResponse {
@@ -110,11 +110,11 @@ impl RPCRequestHandler for RPCGetIsTraitImplementedRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let contract_identifier = self
             .contract_identifier

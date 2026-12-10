@@ -31,7 +31,7 @@ use crate::net::http::{
     HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 use crate::util_lib::db::Error as db_error;
 
 /// Trait for converting an item to StacksHttpResponse directly
@@ -463,11 +463,11 @@ impl RPCRequestHandler for RPCNakamotoTenureBlocksRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let consensus_hash = self
             .consensus_hash

@@ -30,7 +30,7 @@ use crate::net::httpcore::{
     request, HttpRequestContentsExtensions as _, RPCRequestHandler, StacksHttpRequest,
     StacksHttpResponse,
 };
-use crate::net::{Error as NetError, StacksNodeState, TipRequest, MAX_HEADERS};
+use crate::net::{Error as NetError, ReadOnlyNodeState, TipRequest, MAX_HEADERS};
 use crate::util_lib::db::{DBConn, Error as DBError};
 
 #[derive(Clone, Default)]
@@ -140,11 +140,11 @@ impl RPCRequestHandler for RPCHeadersRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let quantity = self
             .quantity

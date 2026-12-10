@@ -45,7 +45,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksHttpRequest, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState, StacksHttpRequest};
 
 #[cfg(all(feature = "profiler", target_os = "linux", target_arch = "x86_64"))]
 struct BlockReplayProfiler {
@@ -612,11 +612,11 @@ impl RPCRequestHandler for RPCNakamotoBlockReplayRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let Some(block_id) = &self.block_id else {
             return Err(NetError::SendError("Missing `block_id`".into()));

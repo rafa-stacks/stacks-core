@@ -32,7 +32,7 @@ use crate::net::http::{
     HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksHttpRequest, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState, StacksHttpRequest};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RPCNakamotoBlockSimulateMint {
@@ -218,11 +218,11 @@ impl RPCRequestHandler for RPCNakamotoBlockSimulateRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let Some(block_id) = &self.block_id else {
             return Err(NetError::SendError("Missing `block_id`".into()));

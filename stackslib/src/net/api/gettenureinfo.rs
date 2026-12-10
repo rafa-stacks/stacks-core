@@ -24,7 +24,7 @@ use crate::net::http::{
     HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct RPCNakamotoTenureInfoRequestHandler {}
@@ -93,11 +93,11 @@ impl RPCRequestHandler for RPCNakamotoTenureInfoRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let info = node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
             RPCGetTenureInfo {

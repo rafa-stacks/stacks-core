@@ -31,7 +31,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, PeerHost, StacksNodeState};
+use crate::net::{Error as NetError, PeerHost, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct GetBlockViewRequestHandler {
@@ -100,11 +100,11 @@ impl RPCRequestHandler for GetBlockViewRequestHandler {
         self.block_id = None;
     }
 
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let block_id = self
             .block_id

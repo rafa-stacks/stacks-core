@@ -902,6 +902,84 @@ pub struct MemPoolDB {
     pub blacklist_max_size: u64,
 }
 
+/// Read-only handle to the mempool SQLite database (`SQLITE_OPEN_READ_ONLY`).
+///
+/// Opens the database without running schema migrations or acquiring SQLite write locks.
+pub struct ReadOnlyMemPoolDB {
+    db: DBConn,
+    path: String,
+}
+
+impl ReadOnlyMemPoolDB {
+    /// Open an existing mempool SQLite database file in read-only mode.
+    pub fn open_db(db_path: &str) -> Result<Self, db_error> {
+        if fs::metadata(db_path).is_err() {
+            return Err(db_error::NoDBError);
+        }
+        let db = sqlite_open(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY, true)?;
+        Ok(Self {
+            db,
+            path: db_path.to_owned(),
+        })
+    }
+
+    /// Open the mempool database inside a chainstate root directory in read-only mode.
+    pub fn open_in_chainstate_root(chainstate_root_path: &str) -> Result<Self, db_error> {
+        let db_path = MemPoolDB::db_path(chainstate_root_path)?;
+        Self::open_db(&db_path)
+    }
+
+    /// Borrow the underlying read-only SQLite connection.
+    pub fn conn(&self) -> &DBConn {
+        &self.db
+    }
+
+    /// Borrow a lightweight read-only reference view.
+    pub fn as_read_only(&self) -> MemPoolReadOnlyRef<'_> {
+        MemPoolReadOnlyRef {
+            conn: &self.db,
+            path: &self.path,
+        }
+    }
+
+    /// Open an additional read-only SQLite connection (e.g., for streaming mempool queries).
+    pub fn reopen_readonly(&self) -> Result<DBConn, db_error> {
+        if let Err(e) = fs::metadata(&self.path) {
+            return Err(db_error::IOError(e));
+        }
+        Ok(sqlite_open(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            true,
+        )?)
+    }
+}
+
+/// Borrowed read-only view of the mempool database, constructible from either
+/// `MemPoolDB` or `ReadOnlyMemPoolDB`.
+#[derive(Clone, Copy)]
+pub struct MemPoolReadOnlyRef<'a> {
+    conn: &'a DBConn,
+    path: &'a str,
+}
+
+impl<'a> MemPoolReadOnlyRef<'a> {
+    pub fn conn(&self) -> &'a DBConn {
+        self.conn
+    }
+
+    pub fn reopen_readonly(&self) -> Result<DBConn, db_error> {
+        if let Err(e) = fs::metadata(self.path) {
+            return Err(db_error::IOError(e));
+        }
+        Ok(sqlite_open(
+            self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            true,
+        )?)
+    }
+}
+
 pub struct MemPoolTx<'a> {
     tx: DBTx<'a>,
     admitter: &'a mut MemPoolAdmitter,
@@ -1414,6 +1492,19 @@ impl MemPoolDB {
 
         let conn = sqlite_open(&self.path, open_flags, true)?;
         Ok(conn)
+    }
+
+    /// Borrow a read-only view of this mempool database.
+    pub fn as_read_only(&self) -> MemPoolReadOnlyRef<'_> {
+        MemPoolReadOnlyRef {
+            conn: &self.db,
+            path: &self.path,
+        }
+    }
+
+    /// Return the underlying database path.
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// Open the mempool db within the chainstate directory.

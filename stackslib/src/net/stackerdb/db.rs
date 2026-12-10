@@ -508,6 +508,11 @@ impl StackerDBs {
         Self::instantiate(&self.path, true)
     }
 
+    /// Open the StackerDBs again in read-only mode (`SQLITE_OPEN_READ_ONLY`).
+    pub fn reopen_readonly(&self) -> Result<StackerDBs, net_error> {
+        Self::instantiate(&self.path, false)
+    }
+
     /// Open a transaction on the Stacker DB.
     /// The config would be obtained from a DBSelector instance
     pub fn tx_begin(&mut self, config: StackerDBConfig) -> Result<StackerDBTx<'_>, db_error> {

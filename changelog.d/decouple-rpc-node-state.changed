@@ -1,0 +1,1 @@
+Decoupled HTTP RPC handlers and `StacksNodeState` from `&mut PeerNetwork` by introducing a shared `RpcNetworkSnapshot`, `ProposalThreadTracker`, compile-time read-only `ReadOnlyNodeState`, `RPCRequestHandler::is_read_only()` + `Send` bounds, and standalone `ReadOnlyRpcContext` / `WriteRpcContext` execution contexts.

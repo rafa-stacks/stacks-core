@@ -30,7 +30,7 @@ use crate::net::http::{
     HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct RPCGetAttachmentsInvRequestHandler {
@@ -132,11 +132,11 @@ impl RPCRequestHandler for RPCGetAttachmentsInvRequestHandler {
         self.page_indexes = None;
     }
 
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let index_block_hash = self
             .index_block_hash
@@ -175,23 +175,20 @@ impl RPCRequestHandler for RPCGetAttachmentsInvRequestHandler {
         let mut pages = vec![];
 
         for page_index in page_indexes.iter() {
-            let page_res =
-                node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
-                    match network
-                        .get_atlasdb()
-                        .get_attachments_available_at_page_index(*page_index, &index_block_hash)
-                    {
-                        Ok(inventory) => Ok(AttachmentPage {
-                            inventory,
-                            index: *page_index,
-                        }),
-                        Err(e) => {
-                            let msg = format!("Unable to read Atlas DB - {}", e);
-                            warn!("{}", msg);
-                            Err(msg)
-                        }
-                    }
-                });
+            let page_res = match node
+                .atlasdb()
+                .get_attachments_available_at_page_index(*page_index, &index_block_hash)
+            {
+                Ok(inventory) => Ok(AttachmentPage {
+                    inventory,
+                    index: *page_index,
+                }),
+                Err(e) => {
+                    let msg = format!("Unable to read Atlas DB - {}", e);
+                    warn!("{}", msg);
+                    Err(msg)
+                }
+            };
 
             match page_res {
                 Ok(page) => {

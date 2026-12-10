@@ -25,7 +25,7 @@ use crate::net::http::{
     HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, HttpServerError, StacksNodeState};
+use crate::net::{Error as NetError, HttpServerError, ReadOnlyNodeState};
 
 pub(crate) const SINGLESIG_TX_TRANSFER_LEN: u64 = 180;
 
@@ -75,11 +75,11 @@ impl RPCRequestHandler for RPCGetStxTransferCostRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         // NOTE: The estimated length isn't needed per se because we're returning a fee rate, but
         // we do need an absolute length to use the estimator (so supply a common one).

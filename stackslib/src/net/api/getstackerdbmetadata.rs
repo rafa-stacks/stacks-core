@@ -26,7 +26,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct RPCGetStackerDBMetadataRequestHandler {
@@ -87,28 +87,25 @@ impl RPCRequestHandler for RPCGetStackerDBMetadataRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let contract_identifier = self
             .contract_identifier
             .take()
             .ok_or(NetError::SendError("`contract_identifier` not set".into()))?;
 
-        let metadata_resp =
-            node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
-                network
-                    .get_stackerdbs()
-                    .get_db_slot_metadata(&contract_identifier)
-                    .map_err(|_e| {
-                        StacksHttpResponse::new_error(
-                            &preamble,
-                            &HttpNotFound::new("StackerDB contract not found".to_string()),
-                        )
-                    })
+        let metadata_resp = node
+            .stackerdbs()
+            .get_db_slot_metadata(&contract_identifier)
+            .map_err(|_e| {
+                StacksHttpResponse::new_error(
+                    &preamble,
+                    &HttpNotFound::new("StackerDB contract not found".to_string()),
+                )
             });
 
         let metadata_resp = match metadata_resp {

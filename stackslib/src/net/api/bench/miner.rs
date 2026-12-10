@@ -25,7 +25,7 @@ use crate::net::http::{
     HttpResponse, HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState, StacksNodeState};
 
 pub const BENCH_MINER_PATH: &str = "/bench/v1/miner";
 
@@ -136,11 +136,11 @@ impl HttpRequest for RPCBenchMinerCommandRequestHandler {
 impl RPCRequestHandler for RPCBenchMinerStatusRequestHandler {
     fn restart(&mut self) {}
 
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        _node: &mut StacksNodeState,
+        _node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let preamble = HttpResponsePreamble::ok_json(&preamble);
         let body = HttpResponseContents::try_from_json(&miner_hooks::status())?;
@@ -151,6 +151,10 @@ impl RPCRequestHandler for RPCBenchMinerStatusRequestHandler {
 impl RPCRequestHandler for RPCBenchMinerCommandRequestHandler {
     fn restart(&mut self) {
         self.command = None;
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
     }
 
     fn try_handle_request(

@@ -45,7 +45,7 @@ use crate::net::asn::*;
 use crate::net::chat::*;
 use crate::net::db::PeerDB;
 use crate::net::http::{HttpRequestContents, HttpRequestPreamble};
-use crate::net::httpcore::StacksHttpMessage;
+use crate::net::httpcore::{HttpRequestContentsExtensions as _, StacksHttpMessage};
 use crate::net::p2p::*;
 use crate::net::relay::*;
 use crate::net::test::*;

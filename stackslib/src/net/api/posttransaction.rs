@@ -165,6 +165,10 @@ impl RPCRequestHandler for RPCPostTransactionRequestHandler {
         self.attachment = None;
     }
 
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Make the response
     fn try_handle_request(
         &mut self,
@@ -180,78 +184,79 @@ impl RPCRequestHandler for RPCPostTransactionRequestHandler {
 
         let txid = tx.txid();
 
-        let data_resp = node.with_node_state(|network, sortdb, chainstate, mempool, rpc_args| {
-            if mempool.has_tx(&txid) {
-                // will not accept
-                debug!("Mempool already has POSTed transaction {}", &txid);
-                return Ok(false);
-            }
+        let data_resp =
+            node.with_tx_write_state(|_network, sortdb, chainstate, mempool, atlasdb, rpc_args| {
+                if mempool.has_tx(&txid) {
+                    // will not accept
+                    debug!("Mempool already has POSTed transaction {}", &txid);
+                    return Ok(false);
+                }
 
-            let event_observer = rpc_args.event_observer;
-            let burn_tip = self.get_canonical_burn_chain_tip(&preamble, sortdb)?;
-            let stacks_epoch = self.get_stacks_epoch(&preamble, sortdb, burn_tip.block_height)?;
+                let event_observer = rpc_args.event_observer;
+                let burn_tip = self.get_canonical_burn_chain_tip(&preamble, sortdb)?;
+                let stacks_epoch =
+                    self.get_stacks_epoch(&preamble, sortdb, burn_tip.block_height)?;
 
-            // check for defects which can be determined statically
-            if Relayer::do_static_problematic_checks()
-                && Relayer::static_check_problematic_relayed_tx(
-                    chainstate.mainnet,
-                    stacks_epoch.epoch_id,
+                // check for defects which can be determined statically
+                if Relayer::do_static_problematic_checks()
+                    && Relayer::static_check_problematic_relayed_tx(
+                        chainstate.mainnet,
+                        stacks_epoch.epoch_id,
+                        &tx,
+                    )
+                    .is_err()
+                {
+                    // we statically check the tx for known problems, and it had some.  Reject.
+                    debug!(
+                        "Transaction {} is problematic; will not store or relay",
+                        &tx.txid()
+                    );
+                    return Ok(false);
+                }
+
+                let stacks_tip = self.get_stacks_chain_tip(&preamble, sortdb, chainstate)?;
+
+                // accept to mempool
+                if let Err(e) = mempool.submit(
+                    chainstate,
+                    sortdb,
+                    &stacks_tip.consensus_hash,
+                    &stacks_tip.anchored_header.block_hash(),
                     &tx,
-                )
-                .is_err()
-            {
-                // we statically check the tx for known problems, and it had some.  Reject.
-                debug!(
-                    "Transaction {} is problematic; will not store or relay",
-                    &tx.txid()
-                );
-                return Ok(false);
-            }
+                    event_observer,
+                    &stacks_epoch.block_limit,
+                    &stacks_epoch.epoch_id,
+                ) {
+                    return Err(StacksHttpResponse::new_error(
+                        &preamble,
+                        &HttpBadRequest::new_json(e.into_json(&txid)),
+                    ));
+                };
 
-            let stacks_tip = self.get_stacks_chain_tip(&preamble, sortdb, chainstate)?;
-
-            // accept to mempool
-            if let Err(e) = mempool.submit(
-                chainstate,
-                sortdb,
-                &stacks_tip.consensus_hash,
-                &stacks_tip.anchored_header.block_hash(),
-                &tx,
-                event_observer,
-                &stacks_epoch.block_limit,
-                &stacks_epoch.epoch_id,
-            ) {
-                return Err(StacksHttpResponse::new_error(
-                    &preamble,
-                    &HttpBadRequest::new_json(e.into_json(&txid)),
-                ));
-            };
-
-            // store attachment as well, if it's part of a contract-call
-            if let Some(ref attachment) = attachment_opt {
-                if let TransactionPayload::ContractCall(ref contract_call) = tx.payload {
-                    if network
-                        .get_atlasdb()
-                        .should_keep_attachment(&contract_call.to_clarity_contract_id(), attachment)
-                    {
-                        network
-                            .get_atlasdb_mut()
-                            .insert_uninstantiated_attachment(attachment)
-                            .map_err(|e| {
-                                StacksHttpResponse::new_error(
-                                    &preamble,
-                                    &HttpServerError::new(format!(
-                                        "Failed to store contract-call attachment: {:?}",
-                                        &e
-                                    )),
-                                )
-                            })?;
+                // store attachment as well, if it's part of a contract-call
+                if let Some(ref attachment) = attachment_opt {
+                    if let TransactionPayload::ContractCall(ref contract_call) = tx.payload {
+                        if atlasdb.should_keep_attachment(
+                            &contract_call.to_clarity_contract_id(),
+                            attachment,
+                        ) {
+                            atlasdb
+                                .insert_uninstantiated_attachment(attachment)
+                                .map_err(|e| {
+                                    StacksHttpResponse::new_error(
+                                        &preamble,
+                                        &HttpServerError::new(format!(
+                                            "Failed to store contract-call attachment: {:?}",
+                                            &e
+                                        )),
+                                    )
+                                })?;
+                        }
                     }
                 }
-            }
 
-            Ok(true)
-        });
+                Ok(true)
+            });
 
         let (accepted, txid) = match data_resp {
             Ok(accepted) => (accepted, txid),

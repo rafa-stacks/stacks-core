@@ -26,7 +26,7 @@ use crate::net::http::{
     HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Clone, Default)]
 pub struct RPCGetStackerDBChunkRequestHandler {
@@ -107,11 +107,11 @@ impl RPCRequestHandler for RPCGetStackerDBChunkRequestHandler {
     /// streamed (and lead to corrupt data being sent).  As a result, StackerDB chunks are capped
     /// at 1MB, and StackerDB replication is always an opt-in protocol.  Node operators subscribe
     /// to StackerDB replicas at their own risk.
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let contract_identifier = self
             .contract_identifier
@@ -123,52 +123,47 @@ impl RPCRequestHandler for RPCGetStackerDBChunkRequestHandler {
             .ok_or(NetError::SendError("`slot_id` not set".into()))?;
         let slot_version = self.slot_version.take();
 
-        let chunk_resp =
-            node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
-                let chunk_res = if let Some(version) = slot_version.as_ref() {
-                    network
-                        .get_stackerdbs()
-                        .get_chunk(&contract_identifier, slot_id, *version)
-                        .map(|chunk_data| chunk_data.map(|chunk_data| chunk_data.data))
-                } else {
-                    network
-                        .get_stackerdbs()
-                        .get_latest_chunk(&contract_identifier, slot_id)
-                };
+        let chunk_res = if let Some(version) = slot_version.as_ref() {
+            node.stackerdbs()
+                .get_chunk(&contract_identifier, slot_id, *version)
+                .map(|chunk_data| chunk_data.map(|chunk_data| chunk_data.data))
+        } else {
+            node.stackerdbs()
+                .get_latest_chunk(&contract_identifier, slot_id)
+        };
 
-                match chunk_res {
-                    Ok(Some(chunk)) => {
-                        debug!(
-                            "Loaded {}-byte chunk for {} slot {} version {:?}",
-                            chunk.len(),
-                            &contract_identifier,
-                            slot_id,
-                            &slot_version
-                        );
-                        Ok(chunk)
-                    }
-                    Ok(None) | Err(NetError::NoSuchStackerDB(..)) => {
-                        // not found
-                        Err(StacksHttpResponse::new_error(
-                            &preamble,
-                            &HttpNotFound::new("StackerDB contract or chunk not found".to_string()),
-                        ))
-                    }
-                    Err(e) => {
-                        // some other error
-                        error!("Failed to load StackerDB chunk";
-                               "smart_contract_id" => contract_identifier.to_string(),
-                               "slot_id" => slot_id,
-                               "slot_version" => slot_version,
-                               "error" => format!("{:?}", &e)
-                        );
-                        Err(StacksHttpResponse::new_error(
-                            &preamble,
-                            &HttpServerError::new("Failed to load StackerDB chunk".to_string()),
-                        ))
-                    }
-                }
-            });
+        let chunk_resp = match chunk_res {
+            Ok(Some(chunk)) => {
+                debug!(
+                    "Loaded {}-byte chunk for {} slot {} version {:?}",
+                    chunk.len(),
+                    &contract_identifier,
+                    slot_id,
+                    &slot_version
+                );
+                Ok(chunk)
+            }
+            Ok(None) | Err(NetError::NoSuchStackerDB(..)) => {
+                // not found
+                Err(StacksHttpResponse::new_error(
+                    &preamble,
+                    &HttpNotFound::new("StackerDB contract or chunk not found".to_string()),
+                ))
+            }
+            Err(e) => {
+                // some other error
+                error!("Failed to load StackerDB chunk";
+                       "smart_contract_id" => contract_identifier.to_string(),
+                       "slot_id" => slot_id,
+                       "slot_version" => slot_version,
+                       "error" => format!("{:?}", &e)
+                );
+                Err(StacksHttpResponse::new_error(
+                    &preamble,
+                    &HttpServerError::new("Failed to load StackerDB chunk".to_string()),
+                ))
+            }
+        };
 
         let chunk_resp = match chunk_resp {
             Ok(chunk) => chunk,

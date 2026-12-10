@@ -77,7 +77,7 @@ mod read_only;
 pub mod txsimulate;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 impl RPCRoutesBuilder {
     /// Register all RPC methods.

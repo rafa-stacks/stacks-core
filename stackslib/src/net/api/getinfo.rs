@@ -32,7 +32,8 @@ use crate::net::httpcore::{
     HttpPreambleExtensions as _, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse,
 };
 use crate::net::p2p::PeerNetwork;
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::rpc_state::RpcNetworkSnapshot;
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 use crate::version_string;
 
 /// The request to GET /v2/info
@@ -85,8 +86,8 @@ pub struct RPCPeerInfoData {
 }
 
 impl RPCPeerInfoData {
-    pub fn from_network(
-        network: &PeerNetwork,
+    pub fn from_snapshot(
+        network: &RpcNetworkSnapshot,
         chainstate: &StacksChainState,
         exit_at_block_height: Option<u64>,
         genesis_chainstate_hash: &Sha256Sum,
@@ -146,6 +147,25 @@ impl RPCPeerInfoData {
             tenure_height: coinbase_height,
         }
     }
+
+    pub fn from_network(
+        network: &PeerNetwork,
+        chainstate: &StacksChainState,
+        exit_at_block_height: Option<u64>,
+        genesis_chainstate_hash: &Sha256Sum,
+        coinbase_height: u64,
+        ibd: bool,
+    ) -> RPCPeerInfoData {
+        let snapshot = network.build_rpc_snapshot(ibd);
+        Self::from_snapshot(
+            &snapshot,
+            chainstate,
+            exit_at_block_height,
+            genesis_chainstate_hash,
+            coinbase_height,
+            ibd,
+        )
+    }
 }
 
 /// Decode the HTTP request
@@ -185,19 +205,19 @@ impl RPCRequestHandler for RPCPeerInfoRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
-        let ibd = node.ibd;
+        let ibd = node.ibd();
 
         let rpc_peer_info: Result<RPCPeerInfoData, StacksHttpResponse> =
             node.with_node_state(|network, _sortdb, chainstate, _mempool, rpc_args| {
                 let coinbase_height = network.stacks_tip.coinbase_height;
 
-                Ok(RPCPeerInfoData::from_network(
+                Ok(RPCPeerInfoData::from_snapshot(
                     network,
                     chainstate,
                     rpc_args.exit_at_block_height,

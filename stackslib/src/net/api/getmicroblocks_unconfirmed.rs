@@ -30,7 +30,7 @@ use crate::net::http::{
     HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{request, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState, MAX_MICROBLOCKS_UNCONFIRMED};
+use crate::net::{Error as NetError, ReadOnlyNodeState, MAX_MICROBLOCKS_UNCONFIRMED};
 use crate::util_lib::db::DBConn;
 
 #[derive(Clone, Default)]
@@ -139,11 +139,11 @@ impl RPCRequestHandler for RPCMicroblocksUnconfirmedRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let block_id = self
             .parent_block_id

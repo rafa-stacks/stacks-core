@@ -22,7 +22,7 @@ use crate::net::http::{
     HttpResponseContents, HttpResponsePayload, HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 /// The response for the GET /v3/health endpoint
 /// This endpoint returns the difference in height between the node and its most advanced neighbor
@@ -89,11 +89,11 @@ impl RPCRequestHandler for RPCGetHealthRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let ((max_stacks_neighbor_address, max_stacks_height_of_neighbors), node_stacks_tip_height) =
             node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {

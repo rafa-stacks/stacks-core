@@ -217,8 +217,7 @@ impl HttpPeer {
         outbound_url: Option<UrlString>,
         initial_request: Option<StacksHttpRequest>,
     ) -> Result<(), net_error> {
-        let send_buffer_size = node_state
-            .with_node_state(|network, _, _, _, _| network.connection_opts.socket_send_buffer_size);
+        let send_buffer_size = node_state.network().connection_opts.socket_send_buffer_size;
 
         let client_addr = match socket.peer_addr() {
             Ok(addr) => addr,

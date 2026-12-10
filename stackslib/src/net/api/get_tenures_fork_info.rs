@@ -31,7 +31,7 @@ use crate::net::http::{
     HttpResponsePayload, HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 pub static RPC_TENURE_FORKING_INFO_PATH: &str = "/v3/tenures/fork_info";
 
@@ -201,11 +201,11 @@ impl RPCRequestHandler for GetTenuresForkInfo {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let result = node.with_node_state(|network, sortdb, chainstate, _mempool, _rpc_args| {
             let start_from = self

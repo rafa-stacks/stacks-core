@@ -946,6 +946,10 @@ impl RPCRequestHandler for RPCBlockProposalRequestHandler {
         self.block_proposal = None
     }
 
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Make the response
     fn try_handle_request(
         &mut self,
@@ -967,8 +971,9 @@ impl RPCRequestHandler for RPCBlockProposalRequestHandler {
             "parent_stacks_block_id" => %block_proposal.block.header.parent_block_id,
         );
 
+        let proposal_thread = node.proposal_thread().clone();
         let res = node.with_node_state(|network, sortdb, chainstate, _mempool, rpc_args| {
-            if network.is_proposal_thread_running() {
+            if proposal_thread.is_running() {
                 return Err((
                     TOO_MANY_REQUESTS_STATUS,
                     Box::new(NetError::SendError(
@@ -1024,7 +1029,7 @@ impl RPCRequestHandler for RPCBlockProposalRequestHandler {
                         )),
                     )
                 })?;
-            network.set_proposal_thread(thread_info);
+            proposal_thread.set(thread_info);
             Ok(())
         });
 

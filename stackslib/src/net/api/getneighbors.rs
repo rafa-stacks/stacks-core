@@ -27,7 +27,9 @@ use crate::net::http::{
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
 use crate::net::p2p::PeerNetwork;
-use crate::net::{Error as NetError, NeighborKey, StacksNodeState, MAX_NEIGHBORS_DATA_LEN};
+use crate::net::rpc_state::RpcNetworkSnapshot;
+use crate::net::{Error as NetError, NeighborKey, ReadOnlyNodeState, MAX_NEIGHBORS_DATA_LEN};
+use crate::util_lib::db::DBConn;
 
 #[derive(Clone, Default)]
 pub struct RPCNeighborsRequestHandler {}
@@ -118,13 +120,15 @@ pub struct RPCNeighborsInfo {
 }
 
 impl RPCNeighborsInfo {
-    /// Load neighbor address information from the peer network
-    pub fn from_p2p(network: &PeerNetwork) -> Result<RPCNeighborsInfo, NetError> {
+    /// Load neighbor address information from a published network snapshot and read-only PeerDB connection.
+    pub fn from_snapshot(
+        network: &RpcNetworkSnapshot,
+        peerdb_conn: &DBConn,
+    ) -> Result<RPCNeighborsInfo, NetError> {
         let network_epoch = network.get_current_epoch().network_epoch;
         let network_id = network.get_local_peer().network_id;
         let max_neighbor_age = network.get_connection_opts().max_neighbor_age;
         let burnchain_view = network.get_chain_view();
-        let peerdb_conn = network.peerdb_conn();
 
         let bootstrap_nodes =
             PeerDB::get_bootstrap_peers(peerdb_conn, network_id).map_err(NetError::DBError)?;
@@ -173,31 +177,18 @@ impl RPCNeighborsInfo {
 
         let mut inbound = vec![];
         let mut outbound = vec![];
-        for event_id in network.iter_peer_event_ids() {
-            let convo = if let Some(convo) = network.get_p2p_convo(*event_id) {
-                convo
+        for peer in network.active_peers.iter() {
+            let entry = RPCNeighbor::from_neighbor_key_and_pubkh(
+                peer.neighbor_key.clone(),
+                peer.public_key_hash.clone(),
+                peer.authenticated,
+                peer.stackerdb_contract_ids.clone(),
+                Some(peer.age()),
+            );
+            if peer.outbound {
+                outbound.push(entry);
             } else {
-                continue;
-            };
-
-            let nk = convo.to_neighbor_key();
-            let naddr = convo.to_neighbor_address();
-            if convo.is_outbound() {
-                outbound.push(RPCNeighbor::from_neighbor_key_and_pubkh(
-                    nk,
-                    naddr.public_key_hash,
-                    convo.is_authenticated(),
-                    convo.get_stackerdb_contract_ids().to_vec(),
-                    Some(convo.age()),
-                ));
-            } else {
-                inbound.push(RPCNeighbor::from_neighbor_key_and_pubkh(
-                    nk,
-                    naddr.public_key_hash,
-                    convo.is_authenticated(),
-                    convo.get_stackerdb_contract_ids().to_vec(),
-                    Some(convo.age()),
-                ));
+                inbound.push(entry);
             }
         }
 
@@ -207,6 +198,12 @@ impl RPCNeighborsInfo {
             inbound,
             outbound,
         })
+    }
+
+    /// Load neighbor address information from the peer network
+    pub fn from_p2p(network: &PeerNetwork) -> Result<RPCNeighborsInfo, NetError> {
+        let snapshot = network.build_rpc_snapshot(false);
+        Self::from_snapshot(&snapshot, network.peerdb_conn())
     }
 }
 
@@ -247,16 +244,13 @@ impl RPCRequestHandler for RPCNeighborsRequestHandler {
     fn restart(&mut self) {}
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
-        let neighbor_data =
-            node.with_node_state(|network, _sortdb, _chainstate, _mempool, _rpc_args| {
-                RPCNeighborsInfo::from_p2p(network)
-            })?;
+        let neighbor_data = RPCNeighborsInfo::from_snapshot(node.network(), node.peerdb_conn())?;
 
         let preamble = HttpResponsePreamble::ok_json(&preamble);
         let body = HttpResponseContents::try_from_json(&neighbor_data)?;

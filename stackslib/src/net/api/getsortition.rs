@@ -33,7 +33,7 @@ use crate::net::http::{
     HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 use crate::util_lib::db::Error as DBError;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,11 +292,11 @@ impl RPCRequestHandler for GetSortitionHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let result = node.with_node_state(|network, sortdb, _chainstate, _mempool, _rpc_args| {
             let query_result = match self.query {

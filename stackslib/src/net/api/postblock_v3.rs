@@ -143,6 +143,10 @@ impl RPCRequestHandler for RPCPostBlockRequestHandler {
         self.broadcast = None;
     }
 
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Make the response
     fn try_handle_request(
         &mut self,

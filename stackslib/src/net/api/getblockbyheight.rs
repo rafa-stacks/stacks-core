@@ -28,7 +28,7 @@ use crate::net::http::{
 use crate::net::httpcore::{
     HttpRequestContentsExtensions as _, RPCRequestHandler, StacksHttpRequest, StacksHttpResponse,
 };
-use crate::net::{Error as NetError, StacksNodeState, TipRequest};
+use crate::net::{Error as NetError, ReadOnlyNodeState, TipRequest};
 use crate::util_lib::db::Error as DBError;
 
 #[derive(Clone, Default)]
@@ -94,11 +94,11 @@ impl RPCRequestHandler for RPCNakamotoBlockByHeightRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let block_height = self
             .block_height

@@ -32,7 +32,7 @@ use crate::net::http::{
     HttpResponsePreamble,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 
 #[derive(Serialize, Deserialize)]
 pub struct FeeRateEstimateRequestBody {
@@ -196,11 +196,11 @@ impl RPCRequestHandler for RPCPostFeeRateRequestHandler {
     /// Make the response
     /// TODO: accurately estimate the cost/length fee for token transfers, based on mempool
     /// pressure.
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let estimated_len = self
             .estimated_len

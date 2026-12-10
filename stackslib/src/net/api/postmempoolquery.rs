@@ -29,7 +29,7 @@ use crate::net::http::{
     HttpResponsePreamble, HttpServerError,
 };
 use crate::net::httpcore::{RPCRequestHandler, StacksHttpRequest, StacksHttpResponse};
-use crate::net::{Error as NetError, StacksNodeState};
+use crate::net::{Error as NetError, ReadOnlyNodeState};
 use crate::util_lib::db::DBConn;
 
 #[derive(Clone, Default)]
@@ -261,11 +261,11 @@ impl RPCRequestHandler for RPCMempoolQueryRequestHandler {
     }
 
     /// Make the response
-    fn try_handle_request(
+    fn try_handle_request_readonly(
         &mut self,
         preamble: HttpRequestPreamble,
         _contents: HttpRequestContents,
-        node: &mut StacksNodeState,
+        node: &mut ReadOnlyNodeState,
     ) -> Result<(HttpResponsePreamble, HttpResponseContents), NetError> {
         let mempool_query = self
             .mempool_query
@@ -283,7 +283,7 @@ impl RPCRequestHandler for RPCMempoolQueryRequestHandler {
                 "max_txs" => max_txs
             );
 
-            let mempool_db = match mempool.reopen(false) {
+            let mempool_db = match mempool.reopen_readonly() {
                 Ok(db) => db,
                 Err(e) => {
                     return Err(StacksHttpResponse::new_error(&preamble, &HttpServerError::new(format!("Failed to open mempool DB: {:?}", &e))));

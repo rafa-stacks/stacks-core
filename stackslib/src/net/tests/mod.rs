@@ -21,6 +21,7 @@ pub mod inv;
 pub mod mempool;
 pub mod neighbors;
 pub mod relay;
+pub mod rpc_state;
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
