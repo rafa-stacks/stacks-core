@@ -18,8 +18,9 @@ use std::sync::LazyLock;
 
 use prometheus::{
     histogram_opts, labels, opts, register_gauge, register_histogram, register_histogram_vec,
-    register_int_counter, register_int_counter_vec, register_int_gauge, Gauge, Histogram,
-    HistogramTimer, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    register_int_counter, register_int_counter_vec, register_int_gauge, register_int_gauge_vec,
+    Gauge, Histogram, HistogramTimer, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec,
 };
 
 pub static RPC_CALL_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -40,6 +41,52 @@ pub static RPC_CALL_LATENCIES_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(
         ),
         &["path"]
     )
+    .unwrap()
+});
+
+pub static RPC_QUEUE_DEPTH: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "stacks_node_rpc_queue_depth",
+        "Current number of queued HTTP RPC requests waiting for a worker",
+        &["lane"]
+    )
+    .unwrap()
+});
+
+pub static RPC_ACTIVE_WORKERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "stacks_node_rpc_active_workers",
+        "Current number of HTTP RPC worker threads actively executing a request",
+        &["lane"]
+    )
+    .unwrap()
+});
+
+pub static RPC_QUEUE_WAIT_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        histogram_opts!(
+            "stacks_node_rpc_queue_wait_seconds",
+            "Time (seconds) an HTTP RPC request waited in the worker queue before execution",
+            vec![0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+        ),
+        &["lane"]
+    )
+    .unwrap()
+});
+
+pub static RPC_INFLIGHT_REQUESTS: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(opts!(
+        "stacks_node_rpc_inflight_requests",
+        "Current number of in-flight (queued plus active) HTTP RPC requests"
+    ))
+    .unwrap()
+});
+
+pub static RPC_REJECTED_503_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(opts!(
+        "stacks_node_rpc_rejected_503_total",
+        "Total number of HTTP RPC requests rejected with HTTP 503 due to backpressure"
+    ))
     .unwrap()
 });
 

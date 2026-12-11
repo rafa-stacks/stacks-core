@@ -20,7 +20,8 @@ use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use stacks_common::util::hash::Sha256Sum;
+use stacks_common::codec::StacksMessageCodec;
+use stacks_common::util::hash::{to_hex, Sha256Sum};
 
 use crate::burnchains::Txid;
 use crate::chainstate::burn::db::sortdb::SortitionDB;
@@ -483,4 +484,257 @@ fn test_rpc_server_shutdown_releases_port_for_rebind() {
     );
 
     server_2.shutdown_and_join();
+}
+
+#[test]
+fn test_rpc_server_readonly_workers_see_concurrent_wal_writes_and_checkpoints() {
+    let rpc_test = TestRPC::setup(function_name!());
+    rpc_test.peer_1.network.publish_rpc_snapshot(false);
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let (server, mempool_path) = spawn_test_server(&rpc_test, bind_addr, 4, 32, None, None);
+    let server_addr = server.bound_addr();
+
+    let tx = rpc_test.sendable_txs[0].clone();
+    let txid = tx.txid();
+    let expected_tx_hex = to_hex(&tx.serialize_to_vec());
+
+    // 1. Warm up the long-lived read-only worker pool: tx does not exist yet -> 404.
+    let mut pre_handles = vec![];
+    for _ in 0..8 {
+        let txid_copy = txid.clone();
+        pre_handles.push(thread::spawn(move || {
+            let mut req =
+                StacksHttpRequest::new_gettransaction_unconfirmed(server_addr.into(), txid_copy);
+            req.preamble_mut().keep_alive = false;
+            let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+            let parsed = parse_http_response(server_addr, &req, &raw);
+            assert_eq!(parsed.preamble().status_code, 404);
+        }));
+    }
+    for jh in pre_handles {
+        jh.join().unwrap();
+    }
+
+    // 2. Write the transaction via POST /v2/transactions (rpc-writer WAL commit).
+    let mut post_req = StacksHttpRequest::new_post_transaction(server_addr.into(), tx);
+    post_req.preamble_mut().keep_alive = false;
+    let post_raw = send_http_request_raw(server_addr, &post_req.try_serialize().unwrap());
+    let post_parsed = parse_http_response(server_addr, &post_req, &post_raw);
+    assert_eq!(post_parsed.preamble().status_code, 200);
+    assert_eq!(post_parsed.decode_txid().unwrap(), txid);
+
+    // 3. Existing long-lived read-only workers immediately observe the WAL commit without
+    //    reopening their connections or hitting SQLITE_BUSY.
+    let mut post_handles = vec![];
+    for _ in 0..8 {
+        let txid_copy = txid.clone();
+        let expected_hex = expected_tx_hex.clone();
+        post_handles.push(thread::spawn(move || {
+            let mut req =
+                StacksHttpRequest::new_gettransaction_unconfirmed(server_addr.into(), txid_copy);
+            req.preamble_mut().keep_alive = false;
+            let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+            let parsed = parse_http_response(server_addr, &req, &raw);
+            assert_eq!(parsed.preamble().status_code, 200);
+            let unconfirmed = parsed.decode_gettransaction_unconfirmed().unwrap();
+            assert_eq!(unconfirmed.tx, expected_hex);
+        }));
+    }
+    for jh in post_handles {
+        jh.join().unwrap();
+    }
+
+    // 4. Run a WAL checkpoint on a separate read-write connection while workers stay alive
+    //    and confirm read-only workers continue serving 200 OK cleanly.
+    let rw_mempool =
+        MemPoolDB::open_db(&mempool_path, Box::new(UnitEstimator), Box::new(UnitMetric)).unwrap();
+    rw_mempool
+        .conn()
+        .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        .unwrap();
+    drop(rw_mempool);
+
+    let mut after_ckpt_handles = vec![];
+    for _ in 0..8 {
+        let txid_copy = txid.clone();
+        let expected_hex = expected_tx_hex.clone();
+        after_ckpt_handles.push(thread::spawn(move || {
+            let mut req =
+                StacksHttpRequest::new_gettransaction_unconfirmed(server_addr.into(), txid_copy);
+            req.preamble_mut().keep_alive = false;
+            let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+            let parsed = parse_http_response(server_addr, &req, &raw);
+            assert_eq!(parsed.preamble().status_code, 200);
+            let unconfirmed = parsed.decode_gettransaction_unconfirmed().unwrap();
+            assert_eq!(unconfirmed.tx, expected_hex);
+        }));
+    }
+    for jh in after_ckpt_handles {
+        jh.join().unwrap();
+    }
+
+    server.shutdown_and_join();
+}
+
+#[cfg(feature = "monitoring_prom")]
+#[test]
+fn test_rpc_server_prometheus_metrics() {
+    use std::collections::HashSet;
+
+    fn gather_counter(name: &str) -> f64 {
+        ::prometheus::gather()
+            .into_iter()
+            .find(|mf| mf.name() == name)
+            .and_then(|mf| mf.get_metric().first().map(|m| m.get_counter().get_value()))
+            .unwrap_or(0.0)
+    }
+
+    fn gather_gauge(name: &str, label: Option<(&str, &str)>) -> f64 {
+        ::prometheus::gather()
+            .into_iter()
+            .find(|mf| mf.name() == name)
+            .and_then(|mf| {
+                mf.get_metric()
+                    .iter()
+                    .find(|m| match label {
+                        Some((k, v)) => m
+                            .get_label()
+                            .iter()
+                            .any(|lp| lp.name() == k && lp.value() == v),
+                        None => true,
+                    })
+                    .map(|m| m.get_gauge().get_value())
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn gather_histogram_count(name: &str, label: (&str, &str)) -> u64 {
+        ::prometheus::gather()
+            .into_iter()
+            .find(|mf| mf.name() == name)
+            .and_then(|mf| {
+                mf.get_metric()
+                    .iter()
+                    .find(|m| {
+                        m.get_label()
+                            .iter()
+                            .any(|lp| lp.name() == label.0 && lp.value() == label.1)
+                    })
+                    .map(|m| m.get_histogram().get_sample_count())
+            })
+            .unwrap_or(0)
+    }
+
+    let rpc_test = TestRPC::setup(function_name!());
+    rpc_test.peer_1.network.publish_rpc_snapshot(false);
+
+    let before_503 = gather_counter("stacks_node_rpc_rejected_503_total");
+    let before_read_wait =
+        gather_histogram_count("stacks_node_rpc_queue_wait_seconds", ("lane", "read"));
+    let before_write_wait =
+        gather_histogram_count("stacks_node_rpc_queue_wait_seconds", ("lane", "write"));
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(2);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(2);
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let gate_enabled = Arc::new(AtomicBool::new(true));
+
+    let gate_flag = Arc::clone(&gate_enabled);
+    let ro_hook: UnconfirmedStateSyncHook = Arc::new(move |_, _| {
+        if gate_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+    });
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let (server, _) = spawn_test_server(&rpc_test, bind_addr, 1, 1, None, Some(ro_hook));
+    let server_addr = server.bound_addr();
+
+    // 1. Trigger an active read worker + a 503 backpressure rejection.
+    let client_1 = thread::spawn(move || {
+        let mut req = StacksHttpRequest::new_getinfo(server_addr.into(), None);
+        req.preamble_mut().keep_alive = false;
+        let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+        let parsed = parse_http_response(server_addr, &req, &raw);
+        assert_eq!(parsed.preamble().status_code, 200);
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker did not start request 1");
+    let active_while_running =
+        gather_gauge("stacks_node_rpc_active_workers", Some(("lane", "read")));
+    let inflight_while_running = gather_gauge("stacks_node_rpc_inflight_requests", None);
+
+    let mut req_503 = StacksHttpRequest::new_getinfo(server_addr.into(), None);
+    req_503.preamble_mut().keep_alive = false;
+    let raw_503 = send_http_request_raw(server_addr, &req_503.try_serialize().unwrap());
+
+    release_tx.send(()).unwrap();
+    client_1.join().unwrap();
+
+    assert!(
+        active_while_running >= 1.0,
+        "expected >= 1 active read worker, got {active_while_running}"
+    );
+    assert!(
+        inflight_while_running >= 1.0,
+        "expected >= 1 inflight RPC request, got {inflight_while_running}"
+    );
+    assert_eq!(
+        parse_http_response(server_addr, &req_503, &raw_503)
+            .preamble()
+            .status_code,
+        503
+    );
+
+    // 2. Wait for inflight slot to clear, then exercise the write lane.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.inflight_requests() != 0 {
+        assert!(Instant::now() < deadline, "inflight slot was not released");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let tx = rpc_test.sendable_txs[0].clone();
+    let mut post_req = StacksHttpRequest::new_post_transaction(server_addr.into(), tx);
+    post_req.preamble_mut().keep_alive = false;
+    let post_raw = send_http_request_raw(server_addr, &post_req.try_serialize().unwrap());
+    assert_eq!(
+        parse_http_response(server_addr, &post_req, &post_raw)
+            .preamble()
+            .status_code,
+        200
+    );
+
+    server.shutdown_and_join();
+
+    // 3. Verify scraped counters, histograms, and exported Prometheus metric families.
+    assert!(gather_counter("stacks_node_rpc_rejected_503_total") >= before_503 + 1.0);
+    assert!(
+        gather_histogram_count("stacks_node_rpc_queue_wait_seconds", ("lane", "read"))
+            >= before_read_wait + 1
+    );
+    assert!(
+        gather_histogram_count("stacks_node_rpc_queue_wait_seconds", ("lane", "write"))
+            >= before_write_wait + 1
+    );
+
+    let families: HashSet<String> = ::prometheus::gather()
+        .into_iter()
+        .map(|mf| mf.name().to_string())
+        .collect();
+    for expected in [
+        "stacks_node_rpc_queue_depth",
+        "stacks_node_rpc_active_workers",
+        "stacks_node_rpc_queue_wait_seconds",
+        "stacks_node_rpc_inflight_requests",
+        "stacks_node_rpc_rejected_503_total",
+    ] {
+        assert!(
+            families.contains(expected),
+            "expected Prometheus metric family `{expected}` to be registered"
+        );
+    }
 }

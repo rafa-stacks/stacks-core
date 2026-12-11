@@ -104,8 +104,12 @@ pub type ReadOnlyContextFactory =
 /// Factory creating the thread-owned [`WriteRpcContext`] on the dedicated `rpc-writer` thread.
 pub type WriteContextFactory = Box<dyn FnOnce() -> Result<WriteRpcContext, NetError> + Send>;
 
+const RPC_LANE_READ: &str = "read";
+const RPC_LANE_WRITE: &str = "write";
+
 /// Bounded FIFO job queue backed by `Mutex<VecDeque>` + `Condvar`.
 struct JobQueue<T> {
+    lane: &'static str,
     inner: Mutex<JobQueueInner<T>>,
     cv: Condvar,
 }
@@ -117,8 +121,11 @@ struct JobQueueInner<T> {
 }
 
 impl<T> JobQueue<T> {
-    fn new(max_len: usize) -> Self {
+    fn new(lane: &'static str, max_len: usize) -> Self {
+        // Pre-register the labeled queue-depth gauge series at 0.
+        monitoring::add_rpc_queue_depth(lane, 0);
         Self {
+            lane,
             inner: Mutex::new(JobQueueInner {
                 queue: VecDeque::new(),
                 max_len: max_len.max(1),
@@ -137,6 +144,7 @@ impl<T> JobQueue<T> {
             return Err(item);
         }
         guard.queue.push_back(item);
+        monitoring::add_rpc_queue_depth(self.lane, 1);
         self.cv.notify_one();
         Ok(())
     }
@@ -148,6 +156,7 @@ impl<T> JobQueue<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if let Some(item) = guard.queue.pop_front() {
+                monitoring::add_rpc_queue_depth(self.lane, -1);
                 return Some(item);
             }
             if guard.closed {
@@ -166,8 +175,30 @@ impl<T> JobQueue<T> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.closed = true;
+        let dropped = guard.queue.len() as i64;
         guard.queue.clear();
+        if dropped > 0 {
+            monitoring::add_rpc_queue_depth(self.lane, -dropped);
+        }
         self.cv.notify_all();
+    }
+}
+
+/// RAII guard that tracks active worker count for a lane, even if a handler panics.
+struct ActiveWorkerGuard {
+    lane: &'static str,
+}
+
+impl ActiveWorkerGuard {
+    fn new(lane: &'static str) -> Self {
+        monitoring::inc_rpc_active_workers(lane);
+        Self { lane }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        monitoring::dec_rpc_active_workers(self.lane);
     }
 }
 
@@ -185,6 +216,7 @@ impl InflightGuard {
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    monitoring::inc_rpc_inflight_requests();
                     return Some(Self {
                         counter: Arc::clone(counter),
                     });
@@ -198,6 +230,7 @@ impl InflightGuard {
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        monitoring::dec_rpc_inflight_requests();
     }
 }
 
@@ -213,6 +246,7 @@ struct RpcJob {
     path: String,
     metrics_id: String,
     request_latency_ms: u128,
+    enqueued_at: Instant,
     _inflight: InflightGuard,
 }
 
@@ -345,8 +379,8 @@ impl RpcServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let inflight_count = Arc::new(AtomicUsize::new(0));
-        let read_queue = Arc::new(JobQueue::<RpcJob>::new(max_inflight));
-        let write_queue = Arc::new(JobQueue::<RpcJob>::new(max_inflight));
+        let read_queue = Arc::new(JobQueue::<RpcJob>::new(RPC_LANE_READ, max_inflight));
+        let write_queue = Arc::new(JobQueue::<RpcJob>::new(RPC_LANE_WRITE, max_inflight));
         let (response_tx, response_rx) = mpsc::channel::<RpcJobResponse>();
 
         let mut worker_threads = Vec::with_capacity(num_workers);
@@ -518,6 +552,13 @@ impl RpcServer {
         debug!("rpc-worker-{worker_idx} started");
         while let Some(mut job) = queue.pop() {
             let start_time = Instant::now();
+            monitoring::observe_rpc_queue_wait_seconds(
+                RPC_LANE_READ,
+                start_time
+                    .saturating_duration_since(job.enqueued_at)
+                    .as_secs_f64(),
+            );
+            let active_guard = ActiveWorkerGuard::new(RPC_LANE_READ);
             let request_preamble = job.preamble.clone();
             let raw_result = monitoring::instrument_rpc_call(&job.metrics_id, || {
                 ctx.handle_request(
@@ -544,7 +585,8 @@ impl RpcServer {
                 p2p_msg_desc: "None".to_string(),
             };
 
-            // Release the in-flight slot once work is complete before waking rpc-io.
+            // Release worker-active and in-flight slots once work is complete before waking rpc-io.
+            drop(active_guard);
             drop(job._inflight);
 
             if response_tx.send(resp).is_ok() {
@@ -563,6 +605,13 @@ impl RpcServer {
         debug!("rpc-writer started");
         while let Some(mut job) = queue.pop() {
             let start_time = Instant::now();
+            monitoring::observe_rpc_queue_wait_seconds(
+                RPC_LANE_WRITE,
+                start_time
+                    .saturating_duration_since(job.enqueued_at)
+                    .as_secs_f64(),
+            );
+            let active_guard = ActiveWorkerGuard::new(RPC_LANE_WRITE);
             let request_preamble = job.preamble.clone();
             let raw_result = monitoring::instrument_rpc_call(&job.metrics_id, || {
                 ctx.handle_request(
@@ -602,6 +651,7 @@ impl RpcServer {
                 p2p_msg_desc,
             };
 
+            drop(active_guard);
             drop(job._inflight);
 
             if response_tx.send(resp).is_ok() {
@@ -1032,6 +1082,7 @@ impl RpcServer {
                     path,
                     metrics_id,
                     request_latency_ms,
+                    enqueued_at: Instant::now(),
                     _inflight: inflight_guard,
                 };
 
@@ -1107,6 +1158,7 @@ impl RpcServer {
         request_preamble: &HttpRequestPreamble,
         keep_alive: bool,
     ) -> bool {
+        monitoring::increment_rpc_rejected_503_counter();
         warn!(
             "RPC server saturated; rejecting request with HTTP 503";
             "conn_id" => conn_id,

@@ -164,7 +164,9 @@ pub fn spawn_node_rpc_server(
         .with_unconfirmed_state_sync(unconfirmed_state_sync))
     });
 
-    let server_config = RpcServerConfig::new(rpc_bind, connection_opts);
+    let mut server_config = RpcServerConfig::new(rpc_bind, connection_opts);
+    server_config.rpc_threads = config.node.rpc_threads;
+    server_config.max_inflight_rpc_requests = config.node.max_inflight_rpc_requests;
     RpcServer::spawn(
         server_config,
         should_keep_running,

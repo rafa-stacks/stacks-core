@@ -507,6 +507,53 @@ pub fn increment_miner_stop_reason(reason: MinerStopReason) {
         .inc();
 }
 
+#[allow(unused_variables)]
+pub fn add_rpc_queue_depth(lane: &str, delta: i64) {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_QUEUE_DEPTH
+        .with_label_values(&[lane])
+        .add(delta);
+}
+
+#[allow(unused_variables)]
+pub fn inc_rpc_active_workers(lane: &str) {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_ACTIVE_WORKERS
+        .with_label_values(&[lane])
+        .inc();
+}
+
+#[allow(unused_variables)]
+pub fn dec_rpc_active_workers(lane: &str) {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_ACTIVE_WORKERS
+        .with_label_values(&[lane])
+        .dec();
+}
+
+#[allow(unused_variables)]
+pub fn observe_rpc_queue_wait_seconds(lane: &str, seconds: f64) {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_QUEUE_WAIT_SECONDS
+        .with_label_values(&[lane])
+        .observe(seconds);
+}
+
+pub fn inc_rpc_inflight_requests() {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_INFLIGHT_REQUESTS.inc();
+}
+
+pub fn dec_rpc_inflight_requests() {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_INFLIGHT_REQUESTS.dec();
+}
+
+pub fn increment_rpc_rejected_503_counter() {
+    #[cfg(feature = "monitoring_prom")]
+    prometheus::RPC_REJECTED_503_COUNTER.inc();
+}
+
 #[derive(Debug)]
 pub struct SetGlobalBurnchainSignerError;
 

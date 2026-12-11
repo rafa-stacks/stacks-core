@@ -1,0 +1,1 @@
+Added `[node]` configuration knobs `rpc_threads` and `max_inflight_rpc_requests` (with `STACKS_RPC_THREADS`, `STACKS_MAX_INFLIGHT_RPC_REQUESTS`, and `STACKS_MAX_HTTP_CLIENTS` environment-variable overrides) and Prometheus metrics for RPC worker queues, active workers, queue wait latency, in-flight requests, and HTTP 503 backpressure rejections.

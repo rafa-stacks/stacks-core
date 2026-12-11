@@ -80,6 +80,7 @@ use crate::net::connection::{
     DEFAULT_BLOCK_PROPOSAL_MAX_TX_EXECUTION_TIME_SECS,
     DEFAULT_BLOCK_PROPOSAL_VALIDATION_TIMEOUT_SECS,
 };
+use crate::net::rpc_server::{default_rpc_threads, DEFAULT_MAX_INFLIGHT_RPC_REQUESTS};
 use crate::net::stackerdb::{set_log_stackerdb_chunk_sources, STACKERDB_MAX_REPLICATED_DBS};
 use crate::net::{Neighbor, NeighborAddress, NeighborKey};
 use crate::types::chainstate::BurnchainHeaderHash;
@@ -2369,6 +2370,35 @@ pub struct NodeConfig {
     pub pox_5_bond_admin: Option<PrincipalData>,
     /// Principal that can permanently pause PoX-5 signer reward claims.
     pub pox_5_pause_admin: Option<PrincipalData>,
+    /// Number of dedicated read-only HTTP RPC worker threads spawned by the
+    /// multi-threaded RPC server.
+    ///
+    /// Each worker thread holds its own strictly read-only SQLite handles so
+    /// concurrent read-only RPC requests execute in parallel across CPU cores
+    /// without contending on the P2P thread or acquiring SQLite write locks.
+    /// Can also be overridden via the `STACKS_RPC_THREADS` environment variable.
+    /// ---
+    /// @default: `clamp(available_parallelism(), 2, 16)` (or `2` in test builds)
+    /// @notes:
+    ///   - Must be `>= 1`.
+    ///   - If `STACKS_RPC_THREADS` is set in the environment, it takes precedence over the TOML value.
+    /// @toml_example: |
+    ///   rpc_threads = 8
+    pub rpc_threads: usize,
+    /// Maximum number of in-flight (queued plus actively executing) HTTP RPC
+    /// requests across all RPC workers before the server sheds load with
+    /// `HTTP 503 Service Unavailable`.
+    ///
+    /// Can also be overridden via the `STACKS_MAX_INFLIGHT_RPC_REQUESTS`
+    /// environment variable.
+    /// ---
+    /// @default: `256`
+    /// @notes:
+    ///   - Must be `>= 1`.
+    ///   - If `STACKS_MAX_INFLIGHT_RPC_REQUESTS` is set in the environment, it takes precedence over the TOML value.
+    /// @toml_example: |
+    ///   max_inflight_rpc_requests = 512
+    pub max_inflight_rpc_requests: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2699,6 +2729,8 @@ impl Default for NodeConfig {
             pox_5_sbtc_registry_contract: None,
             pox_5_bond_admin: None,
             pox_5_pause_admin: None,
+            rpc_threads: default_rpc_threads(),
+            max_inflight_rpc_requests: DEFAULT_MAX_INFLIGHT_RPC_REQUESTS,
         }
     }
 }
@@ -3622,7 +3654,8 @@ pub struct ConnectionOptionsFile {
     ///
     /// This limits the total number of simultaneous connections the node's RPC/HTTP
     /// server will accept. If this limit is reached, new incoming HTTP connection
-    /// attempts will be rejected.
+    /// attempts will be rejected. Can also be overridden via the
+    /// `STACKS_MAX_HTTP_CLIENTS` environment variable.
     /// ---
     /// @default: `1000`
     pub max_http_clients: Option<u64>,
@@ -4181,9 +4214,12 @@ impl ConnectionOptionsFile {
             disable_inbound_handshakes: self.disable_inbound_handshakes.unwrap_or(false),
             disable_block_download: self.disable_block_download.unwrap_or(false),
             force_disconnect_interval: self.force_disconnect_interval,
-            max_http_clients: self
-                .max_http_clients
-                .unwrap_or_else(|| DEFAULT_CONNECTION_OPTIONS.max_http_clients),
+            max_http_clients: resolve_u64_env_override(
+                "STACKS_MAX_HTTP_CLIENTS",
+                std::env::var("STACKS_MAX_HTTP_CLIENTS").ok(),
+                self.max_http_clients,
+                DEFAULT_CONNECTION_OPTIONS.max_http_clients,
+            )?,
             connect_timeout: self.connect_timeout.unwrap_or(10),
             handshake_timeout: self.handshake_timeout.unwrap_or(default.handshake_timeout),
             max_sockets: self.max_sockets.unwrap_or(800) as usize,
@@ -4303,6 +4339,47 @@ pub struct NodeConfigFile {
     pub pox_5_bond_admin: Option<String>,
     /// Principal that can permanently pause PoX-5 signer reward claims.
     pub pox_5_pause_admin: Option<String>,
+    /// Number of dedicated read-only HTTP RPC worker threads (`>= 1`).
+    /// Overridden by `STACKS_RPC_THREADS` when set.
+    pub rpc_threads: Option<usize>,
+    /// Maximum number of in-flight HTTP RPC requests (`>= 1`) before returning HTTP 503.
+    /// Overridden by `STACKS_MAX_INFLIGHT_RPC_REQUESTS` when set.
+    pub max_inflight_rpc_requests: Option<usize>,
+}
+
+fn resolve_positive_usize_override(
+    env_var: &str,
+    env_val: Option<String>,
+    config_field: &str,
+    toml_val: Option<usize>,
+    default_val: usize,
+) -> Result<usize, String> {
+    let value = match env_val {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("Invalid {env_var} environment variable `{raw}`: {e}"))?,
+        None => toml_val.unwrap_or(default_val),
+    };
+    if value == 0 {
+        return Err(format!("{config_field} must be >= 1"));
+    }
+    Ok(value)
+}
+
+fn resolve_u64_env_override(
+    env_var: &str,
+    env_val: Option<String>,
+    toml_val: Option<u64>,
+    default_val: u64,
+) -> Result<u64, String> {
+    match env_val {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("Invalid {env_var} environment variable `{raw}`: {e}")),
+        None => Ok(toml_val.unwrap_or(default_val)),
+    }
 }
 
 impl NodeConfigFile {
@@ -4434,6 +4511,20 @@ impl NodeConfigFile {
                 .map(PrincipalData::parse)
                 .transpose()
                 .map_err(|e| format!("Invalid pox_5_pause_admin: {e}"))?,
+            rpc_threads: resolve_positive_usize_override(
+                "STACKS_RPC_THREADS",
+                std::env::var("STACKS_RPC_THREADS").ok(),
+                "node.rpc_threads",
+                self.rpc_threads,
+                default_node_config.rpc_threads,
+            )?,
+            max_inflight_rpc_requests: resolve_positive_usize_override(
+                "STACKS_MAX_INFLIGHT_RPC_REQUESTS",
+                std::env::var("STACKS_MAX_INFLIGHT_RPC_REQUESTS").ok(),
+                "node.max_inflight_rpc_requests",
+                self.max_inflight_rpc_requests,
+                default_node_config.max_inflight_rpc_requests,
+            )?,
         };
         Ok(node_config)
     }
@@ -6504,5 +6595,181 @@ mod tests {
     fn build_config_from_toml(s: &str) -> super::Config {
         let config_file = super::ConfigFile::from_str(s).expect("config toml should be valid");
         Config::from_config_file(config_file, true).expect("config should be valid")
+    }
+
+    #[test]
+    fn test_rpc_config_toml_defaults_and_validation() {
+        let default_cfg = build_config_from_toml(
+            r#"
+            [burnchain]
+            mode = "mainnet"
+            "#,
+        );
+        assert_eq!(default_cfg.node.rpc_threads, default_rpc_threads());
+        assert_eq!(
+            default_cfg.node.max_inflight_rpc_requests,
+            DEFAULT_MAX_INFLIGHT_RPC_REQUESTS
+        );
+        assert_eq!(
+            default_cfg.connection_options.max_http_clients,
+            DEFAULT_CONNECTION_OPTIONS.max_http_clients
+        );
+
+        let custom_cfg = build_config_from_toml(
+            r#"
+            [burnchain]
+            mode = "mainnet"
+
+            [node]
+            rpc_threads = 6
+            max_inflight_rpc_requests = 512
+
+            [connection_options]
+            max_http_clients = 2048
+            "#,
+        );
+        assert_eq!(custom_cfg.node.rpc_threads, 6);
+        assert_eq!(custom_cfg.node.max_inflight_rpc_requests, 512);
+        assert_eq!(custom_cfg.connection_options.max_http_clients, 2048);
+
+        let zero_threads = super::ConfigFile::from_str(
+            r#"
+            [burnchain]
+            mode = "mainnet"
+
+            [node]
+            rpc_threads = 0
+            "#,
+        )
+        .expect("TOML should parse");
+        let err = Config::from_config_file(zero_threads, true)
+            .expect_err("rpc_threads = 0 must be rejected");
+        assert!(
+            err.contains("node.rpc_threads must be >= 1"),
+            "unexpected error: {err}"
+        );
+
+        let zero_inflight = super::ConfigFile::from_str(
+            r#"
+            [burnchain]
+            mode = "mainnet"
+
+            [node]
+            max_inflight_rpc_requests = 0
+            "#,
+        )
+        .expect("TOML should parse");
+        let err = Config::from_config_file(zero_inflight, true)
+            .expect_err("max_inflight_rpc_requests = 0 must be rejected");
+        assert!(
+            err.contains("node.max_inflight_rpc_requests must be >= 1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_rpc_config_env_var_overrides() {
+        // Env var takes precedence over TOML and default, with whitespace trimming.
+        assert_eq!(
+            resolve_positive_usize_override(
+                "STACKS_RPC_THREADS",
+                Some(" 12 ".to_string()),
+                "node.rpc_threads",
+                Some(4),
+                2,
+            )
+            .unwrap(),
+            12
+        );
+        // Falls back to TOML when env is unset, then default when both are unset.
+        assert_eq!(
+            resolve_positive_usize_override(
+                "STACKS_RPC_THREADS",
+                None,
+                "node.rpc_threads",
+                Some(4),
+                2,
+            )
+            .unwrap(),
+            4
+        );
+        assert_eq!(
+            resolve_positive_usize_override(
+                "STACKS_MAX_INFLIGHT_RPC_REQUESTS",
+                None,
+                "node.max_inflight_rpc_requests",
+                None,
+                256,
+            )
+            .unwrap(),
+            256
+        );
+        // Non-numeric env value produces a clear error naming the env var.
+        let parse_err = resolve_positive_usize_override(
+            "STACKS_RPC_THREADS",
+            Some("not-a-number".to_string()),
+            "node.rpc_threads",
+            Some(4),
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            parse_err.contains("STACKS_RPC_THREADS"),
+            "unexpected error: {parse_err}"
+        );
+        // Zero via env var is rejected.
+        let zero_err = resolve_positive_usize_override(
+            "STACKS_MAX_INFLIGHT_RPC_REQUESTS",
+            Some("0".to_string()),
+            "node.max_inflight_rpc_requests",
+            Some(128),
+            256,
+        )
+        .unwrap_err();
+        assert!(
+            zero_err.contains("node.max_inflight_rpc_requests must be >= 1"),
+            "unexpected error: {zero_err}"
+        );
+
+        // STACKS_MAX_HTTP_CLIENTS env override supports u64 including 0.
+        assert_eq!(
+            resolve_u64_env_override(
+                "STACKS_MAX_HTTP_CLIENTS",
+                Some("4096".to_string()),
+                Some(1000),
+                1000,
+            )
+            .unwrap(),
+            4096
+        );
+        assert_eq!(
+            resolve_u64_env_override(
+                "STACKS_MAX_HTTP_CLIENTS",
+                Some("0".to_string()),
+                Some(1000),
+                1000,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_u64_env_override("STACKS_MAX_HTTP_CLIENTS", None, Some(500), 1000).unwrap(),
+            500
+        );
+        assert_eq!(
+            resolve_u64_env_override("STACKS_MAX_HTTP_CLIENTS", None, None, 1000).unwrap(),
+            1000
+        );
+        let bad_clients = resolve_u64_env_override(
+            "STACKS_MAX_HTTP_CLIENTS",
+            Some("-5".to_string()),
+            None,
+            1000,
+        )
+        .unwrap_err();
+        assert!(
+            bad_clients.contains("STACKS_MAX_HTTP_CLIENTS"),
+            "unexpected error: {bad_clients}"
+        );
     }
 }
