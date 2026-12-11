@@ -27,9 +27,10 @@ use stacks::net::connection::ConnectionOptions;
 use stacks::net::db::PeerDB;
 use stacks::net::stackerdb::StackerDBs;
 use stacks::net::{
-    Error as NetError, ProposalThreadTracker, ReadOnlyContextFactory, ReadOnlyRpcContext,
-    ReadOnlyRpcContextPaths, RpcNetworkSnapshotHandle, RpcRelaySender, RpcServer, RpcServerConfig,
-    RpcServerHandle, UnconfirmedStateSyncHook, WriteContextFactory, WriteRpcContext,
+    rpc_startup_error_hint, Error as NetError, ProposalThreadTracker, ReadOnlyContextFactory,
+    ReadOnlyRpcContext, ReadOnlyRpcContextPaths, RpcNetworkSnapshotHandle, RpcRelaySender,
+    RpcServer, RpcServerConfig, RpcServerHandle, UnconfirmedStateSyncHook, WriteContextFactory,
+    WriteRpcContext,
 };
 use stacks_common::util::hash::Sha256Sum;
 
@@ -167,11 +168,17 @@ pub fn spawn_node_rpc_server(
     let mut server_config = RpcServerConfig::new(rpc_bind, connection_opts);
     server_config.rpc_threads = config.node.rpc_threads;
     server_config.max_inflight_rpc_requests = config.node.max_inflight_rpc_requests;
+    let rpc_threads = server_config.rpc_threads;
     RpcServer::spawn(
         server_config,
         should_keep_running,
         read_only_factory,
         write_factory,
     )
-    .unwrap_or_else(|e| panic!("FATAL: failed to start HTTP RPC server on {rpc_bind}: {e:?}"))
+    .unwrap_or_else(|e| {
+        if let Some(hint) = rpc_startup_error_hint(&e, rpc_threads) {
+            panic!("FATAL: failed to start HTTP RPC server on {rpc_bind}: {e:?}\n{hint}");
+        }
+        panic!("FATAL: failed to start HTTP RPC server on {rpc_bind}: {e:?}");
+    })
 }

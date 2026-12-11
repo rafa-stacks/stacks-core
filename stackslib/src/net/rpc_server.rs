@@ -21,8 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use mio::net as mio_net;
+use rusqlite::{Error as SqliteError, ErrorCode as SqliteErrorCode};
 use stacks_common::types::net::PeerHost;
 use stacks_common::util::get_epoch_time_secs;
+use stacks_marf::Error as MARFError;
 
 use crate::monitoring;
 use crate::net::connection::ConnectionOptions;
@@ -36,6 +38,7 @@ use crate::net::rpc::{ConversationHttp, InboundHttpMessage};
 use crate::net::rpc_state::{ReadOnlyRpcContext, WriteRpcContext};
 use crate::net::server::HttpPeer;
 use crate::net::Error as NetError;
+use crate::util_lib::db::Error as DBError;
 
 /// Default stack size for RPC worker threads (32 MiB), matching `BLOCK_PROCESSOR_STACK_SIZE`
 /// so deep Clarity VM evaluations do not overflow the thread stack.
@@ -65,6 +68,46 @@ pub fn default_rpc_threads() -> usize {
             .unwrap_or(4)
             .clamp(2, 16)
     }
+}
+
+/// Return true if `err` looks like SQLite `SQLITE_CANTOPEN` (often caused by
+/// `EMFILE` open-file-descriptor exhaustion) or an OS "Too many open files" error.
+fn is_fd_limit_or_cantopen_error(err: &NetError) -> bool {
+    let is_sqlite_cantopen = |sql_err: &SqliteError| {
+        matches!(
+            sql_err,
+            SqliteError::SqliteFailure(ffi_err, _) if ffi_err.code == SqliteErrorCode::CannotOpen
+        )
+    };
+    let is_emfile_str = |s: &str| {
+        s.contains("CannotOpen")
+            || s.contains("unable to open database file")
+            || s.to_ascii_lowercase().contains("too many open files")
+    };
+
+    match err {
+        NetError::DBError(DBError::SqliteError(sql_err)) => is_sqlite_cantopen(sql_err),
+        NetError::DBError(DBError::IndexError(MARFError::SQLError(sql_err)))
+        | NetError::MARFError(MARFError::SQLError(sql_err)) => is_sqlite_cantopen(sql_err),
+        NetError::DBError(DBError::IOError(io_err))
+        | NetError::ReadError(io_err)
+        | NetError::WriteError(io_err) => is_emfile_str(&io_err.to_string()),
+        NetError::ChainstateError(msg) | NetError::SendError(msg) => is_emfile_str(msg),
+        _ => false,
+    }
+}
+
+/// Return an actionable operator hint when [`RpcServer::spawn`] fails due to a
+/// likely open-file-descriptor (`RLIMIT_NOFILE` / `ulimit -n`) limit exhaustion.
+pub fn rpc_startup_error_hint(err: &NetError, rpc_threads: usize) -> Option<String> {
+    if !is_fd_limit_or_cantopen_error(err) {
+        return None;
+    }
+    Some(format!(
+        "Hint: each RPC worker opens its own read-only SQLite handles (configured rpc_threads={rpc_threads}), \
+         which can exhaust the process open-file-descriptor limit (e.g., macOS defaults to `ulimit -n 256`). \
+         Try raising the limit (e.g., `ulimit -n 65536` or `LimitNOFILE=65536`) or lowering `node.rpc_threads` / `STACKS_RPC_THREADS`."
+    ))
 }
 
 /// Configuration for the multi-threaded HTTP [`RpcServer`].
@@ -403,7 +446,11 @@ impl RpcServer {
                             ctx
                         }
                         Err(e) => {
-                            error!("rpc-worker-{worker_idx} failed to initialize read-only context: {e:?}");
+                            if let Some(hint) = rpc_startup_error_hint(&e, num_workers) {
+                                error!("rpc-worker-{worker_idx} failed to initialize read-only context: {e:?}. {hint}");
+                            } else {
+                                error!("rpc-worker-{worker_idx} failed to initialize read-only context: {e:?}");
+                            }
                             let _ = ready_tx.send(Err(e));
                             return;
                         }
@@ -456,7 +503,13 @@ impl RpcServer {
                             ctx
                         }
                         Err(e) => {
-                            error!("rpc-writer failed to initialize write context: {e:?}");
+                            if let Some(hint) = rpc_startup_error_hint(&e, num_workers) {
+                                error!(
+                                    "rpc-writer failed to initialize write context: {e:?}. {hint}"
+                                );
+                            } else {
+                                error!("rpc-writer failed to initialize write context: {e:?}");
+                            }
                             let _ = ready_tx.send(Err(e));
                             return;
                         }

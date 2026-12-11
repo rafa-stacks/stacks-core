@@ -113,9 +113,10 @@ pub mod unsolicited;
 
 pub use crate::net::neighbors::{NeighborComms, PeerNetworkComms};
 pub use crate::net::rpc_server::{
-    default_rpc_threads, ReadOnlyContextFactory, RpcServer, RpcServerConfig, RpcServerHandle,
-    WriteContextFactory, DEFAULT_MAX_INFLIGHT_RPC_REQUESTS, DEFAULT_RPC_IO_POLL_TIMEOUT_MS,
-    DEFAULT_RPC_RELAY_CHANNEL_CAPACITY, DEFAULT_RPC_WORKER_STACK_SIZE,
+    default_rpc_threads, rpc_startup_error_hint, ReadOnlyContextFactory, RpcServer,
+    RpcServerConfig, RpcServerHandle, WriteContextFactory, DEFAULT_MAX_INFLIGHT_RPC_REQUESTS,
+    DEFAULT_RPC_IO_POLL_TIMEOUT_MS, DEFAULT_RPC_RELAY_CHANNEL_CAPACITY,
+    DEFAULT_RPC_WORKER_STACK_SIZE,
 };
 pub use crate::net::rpc_state::{
     ActivePeerSnapshot, ProposalThreadTracker, ReadOnlyNodeState, ReadOnlyRPCHandlerArgs,

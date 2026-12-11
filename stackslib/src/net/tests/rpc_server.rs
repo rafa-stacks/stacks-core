@@ -738,3 +738,56 @@ fn test_rpc_server_prometheus_metrics() {
         );
     }
 }
+
+#[test]
+fn test_rpc_startup_error_hint_for_fd_exhaustion() {
+    use rusqlite::ffi::Error as FfiError;
+    use rusqlite::{Error as SqliteError, ErrorCode as SqliteErrorCode};
+    use stacks_marf::Error as MARFError;
+
+    use crate::net::rpc_startup_error_hint;
+    use crate::util_lib::db::Error as DBError;
+
+    let cantopen_marf = NetError::DBError(DBError::IndexError(MARFError::SQLError(
+        SqliteError::SqliteFailure(
+            FfiError {
+                code: SqliteErrorCode::CannotOpen,
+                extended_code: 14,
+            },
+            Some("unable to open database file".to_string()),
+        ),
+    )));
+    let hint = rpc_startup_error_hint(&cantopen_marf, 8)
+        .expect("SQLITE_CANTOPEN via MARF should produce an FD-limit hint");
+    assert!(hint.contains("ulimit -n"), "unexpected hint: {hint}");
+    assert!(hint.contains("rpc_threads=8"), "unexpected hint: {hint}");
+    assert!(
+        hint.contains("STACKS_RPC_THREADS"),
+        "unexpected hint: {hint}"
+    );
+
+    let cantopen_direct = NetError::DBError(DBError::SqliteError(SqliteError::SqliteFailure(
+        FfiError {
+            code: SqliteErrorCode::CannotOpen,
+            extended_code: 14,
+        },
+        None,
+    )));
+    assert!(rpc_startup_error_hint(&cantopen_direct, 4).is_some());
+
+    let chainstate_err = NetError::ChainstateError(
+        "SqliteFailure(Error { code: CannotOpen, extended_code: 14 })".to_string(),
+    );
+    assert!(rpc_startup_error_hint(&chainstate_err, 4).is_some());
+
+    // Unrelated errors must not produce a misleading FD-limit hint.
+    assert!(rpc_startup_error_hint(&NetError::BindError, 8).is_none());
+    let busy_err = NetError::DBError(DBError::SqliteError(SqliteError::SqliteFailure(
+        FfiError {
+            code: SqliteErrorCode::DatabaseBusy,
+            extended_code: 5,
+        },
+        None,
+    )));
+    assert!(rpc_startup_error_hint(&busy_err, 8).is_none());
+}
