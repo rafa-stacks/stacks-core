@@ -2378,7 +2378,7 @@ pub struct NodeConfig {
     /// without contending on the P2P thread or acquiring SQLite write locks.
     /// Can also be overridden via the `STACKS_RPC_THREADS` environment variable.
     /// ---
-    /// @default: `clamp(available_parallelism(), 2, 16)` (or `2` in test builds)
+    /// @default: `clamp(available_parallelism(), 2, 8)` (or `2` in test builds)
     /// @notes:
     ///   - Must be `>= 1`.
     ///   - If `STACKS_RPC_THREADS` is set in the environment, it takes precedence over the TOML value.

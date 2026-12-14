@@ -482,3 +482,37 @@ fn test_write_rpc_context_executes_without_peer_network_and_wakes_relay() {
         .expect("transaction must be persisted in mempool.sqlite");
     assert_eq!(stored.tx.txid(), expected_txid);
 }
+
+#[test]
+fn test_publish_rpc_snapshot_if_changed() {
+    use std::sync::Arc;
+
+    let mut rpc_test = TestRPC::setup(function_name!());
+    let peer = &mut rpc_test.peer_1;
+
+    let s1 = peer.network.publish_rpc_snapshot(false);
+    // Calling again with no state changes must return the exact same Arc without rebuilding.
+    let s2 = peer.network.publish_rpc_snapshot_if_changed(false);
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "unchanged state should reuse the existing RpcNetworkSnapshot Arc"
+    );
+
+    // Flipping IBD must publish a fresh snapshot while still sharing immutable Burnchain /
+    // ConnectionOptions Arcs.
+    let s3 = peer.network.publish_rpc_snapshot_if_changed(true);
+    assert!(!Arc::ptr_eq(&s1, &s3));
+    assert!(s3.ibd);
+    assert!(Arc::ptr_eq(&s1.burnchain, &s3.burnchain));
+    assert!(Arc::ptr_eq(&s1.connection_opts, &s3.connection_opts));
+
+    // Advancing stacks_tip height must publish a fresh snapshot.
+    peer.network.stacks_tip.height += 1;
+    let s4 = peer.network.publish_rpc_snapshot_if_changed(true);
+    assert!(!Arc::ptr_eq(&s3, &s4));
+    assert_eq!(s4.stacks_tip.height, s3.stacks_tip.height + 1);
+
+    // Another unchanged call reuses s4.
+    let s5 = peer.network.publish_rpc_snapshot_if_changed(true);
+    assert!(Arc::ptr_eq(&s4, &s5));
+}

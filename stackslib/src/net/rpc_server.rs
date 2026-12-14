@@ -66,7 +66,7 @@ pub fn default_rpc_threads() -> usize {
         thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 16)
+            .clamp(2, 8)
     }
 }
 
@@ -150,15 +150,67 @@ pub type WriteContextFactory = Box<dyn FnOnce() -> Result<WriteRpcContext, NetEr
 const RPC_LANE_READ: &str = "read";
 const RPC_LANE_WRITE: &str = "write";
 
-/// Bounded FIFO job queue backed by `Mutex<VecDeque>` + `Condvar`.
+enum WaitState<T> {
+    Waiting,
+    Job(T),
+    Closed,
+}
+
+/// Per-worker direct-handoff slot used to implement LIFO (MRU) idle-worker wakeup.
+struct WaitSlot<T> {
+    state: Mutex<WaitState<T>>,
+    cv: Condvar,
+}
+
+impl<T> WaitSlot<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WaitState::Waiting),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn deliver(&self, state: WaitState<T>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = state;
+        self.cv.notify_one();
+    }
+
+    fn wait_for_job(&self) -> Option<T> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while matches!(*guard, WaitState::Waiting) {
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        match std::mem::replace(&mut *guard, WaitState::Waiting) {
+            WaitState::Job(item) => Some(item),
+            WaitState::Closed => None,
+            WaitState::Waiting => unreachable!(),
+        }
+    }
+}
+
+/// Bounded job queue with LIFO (MRU) idle-worker wakeup and FIFO overflow buffering.
+///
+/// Waking the most-recently-used idle worker keeps low-concurrency traffic warm on a
+/// single worker's CPU L1/L2 caches, SQLite page caches, and MARF block/trie caches,
+/// while still scaling out across all worker threads immediately under concurrent load.
 struct JobQueue<T> {
     lane: &'static str,
     inner: Mutex<JobQueueInner<T>>,
-    cv: Condvar,
 }
 
 struct JobQueueInner<T> {
     queue: VecDeque<T>,
+    idle_waiters: Vec<Arc<WaitSlot<T>>>,
     max_len: usize,
     closed: bool,
 }
@@ -171,33 +223,46 @@ impl<T> JobQueue<T> {
             lane,
             inner: Mutex::new(JobQueueInner {
                 queue: VecDeque::new(),
+                idle_waiters: Vec::new(),
                 max_len: max_len.max(1),
                 closed: false,
             }),
-            cv: Condvar::new(),
         }
     }
 
     fn try_push(&self, item: T) -> Result<(), T> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.closed || guard.queue.len() >= guard.max_len {
-            return Err(item);
+        let handoff_slot = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed {
+                return Err(item);
+            }
+            if let Some(slot) = guard.idle_waiters.pop() {
+                Some(slot)
+            } else {
+                if guard.queue.len() >= guard.max_len {
+                    return Err(item);
+                }
+                guard.queue.push_back(item);
+                monitoring::add_rpc_queue_depth(self.lane, 1);
+                return Ok(());
+            }
+        };
+
+        if let Some(slot) = handoff_slot {
+            slot.deliver(WaitState::Job(item));
         }
-        guard.queue.push_back(item);
-        monitoring::add_rpc_queue_depth(self.lane, 1);
-        self.cv.notify_one();
         Ok(())
     }
 
-    fn pop(&self) -> Option<T> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
+    fn pop(&self, slot: &Arc<WaitSlot<T>>) -> Option<T> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(item) = guard.queue.pop_front() {
                 monitoring::add_rpc_queue_depth(self.lane, -1);
                 return Some(item);
@@ -205,25 +270,30 @@ impl<T> JobQueue<T> {
             if guard.closed {
                 return None;
             }
-            guard = self
-                .cv
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.idle_waiters.push(Arc::clone(slot));
         }
+
+        slot.wait_for_job()
     }
 
     fn close(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.closed = true;
-        let dropped = guard.queue.len() as i64;
-        guard.queue.clear();
-        if dropped > 0 {
-            monitoring::add_rpc_queue_depth(self.lane, -dropped);
+        let waiters = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.closed = true;
+            let dropped = guard.queue.len() as i64;
+            guard.queue.clear();
+            if dropped > 0 {
+                monitoring::add_rpc_queue_depth(self.lane, -dropped);
+            }
+            guard.idle_waiters.drain(..).collect::<Vec<_>>()
+        };
+
+        for slot in waiters {
+            slot.deliver(WaitState::Closed);
         }
-        self.cv.notify_all();
     }
 }
 
@@ -603,7 +673,8 @@ impl RpcServer {
         response_waker: &mio::SetReadiness,
     ) {
         debug!("rpc-worker-{worker_idx} started");
-        while let Some(mut job) = queue.pop() {
+        let wait_slot = Arc::new(WaitSlot::new());
+        while let Some(mut job) = queue.pop(&wait_slot) {
             let start_time = Instant::now();
             monitoring::observe_rpc_queue_wait_seconds(
                 RPC_LANE_READ,
@@ -656,7 +727,8 @@ impl RpcServer {
         response_waker: &mio::SetReadiness,
     ) {
         debug!("rpc-writer started");
-        while let Some(mut job) = queue.pop() {
+        let wait_slot = Arc::new(WaitSlot::new());
+        while let Some(mut job) = queue.pop(&wait_slot) {
             let start_time = Instant::now();
             monitoring::observe_rpc_queue_wait_seconds(
                 RPC_LANE_WRITE,

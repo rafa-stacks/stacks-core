@@ -922,6 +922,21 @@ impl PeerNetwork {
 
     /// Build a fresh `RpcNetworkSnapshot` reflecting this `PeerNetwork`'s current state.
     pub fn build_rpc_snapshot(&self, ibd: bool) -> RpcNetworkSnapshot {
+        let prev = self.rpc_network_snapshot.load();
+        let connection_opts = if prev.connection_opts.as_ref() == &self.connection_opts {
+            Arc::clone(&prev.connection_opts)
+        } else {
+            Arc::new(self.connection_opts.clone())
+        };
+        let burnchain = if prev.burnchain.network_id == self.burnchain.network_id
+            && prev.burnchain.first_block_height == self.burnchain.first_block_height
+            && prev.burnchain.working_dir == self.burnchain.working_dir
+        {
+            Arc::clone(&prev.burnchain)
+        } else {
+            Arc::new(self.burnchain.clone())
+        };
+
         let active_peers = self
             .peers
             .values()
@@ -955,8 +970,8 @@ impl PeerNetwork {
             local_peer: self.local_peer.clone(),
             bound_neighbor_key: self.bind_nk.clone(),
             peer_version: self.peer_version,
-            burnchain: Arc::new(self.burnchain.clone()),
-            connection_opts: Arc::new(self.connection_opts.clone()),
+            burnchain,
+            connection_opts,
             current_epoch,
             current_reward_sets: self.current_reward_sets.clone(),
             stacker_db_configs: self.stacker_db_configs.clone(),
@@ -966,10 +981,68 @@ impl PeerNetwork {
         }
     }
 
+    fn rpc_snapshot_matches(&self, prev: &RpcNetworkSnapshot, ibd: bool) -> bool {
+        if prev.ibd != ibd
+            || prev.stacks_tip != self.stacks_tip
+            || prev.parent_stacks_tip != self.parent_stacks_tip
+            || prev.tenure_start_block_id != self.tenure_start_block_id
+            || prev.burnchain_tip.sortition_id != self.burnchain_tip.sortition_id
+            || prev.burnchain_tip.burn_header_hash != self.burnchain_tip.burn_header_hash
+            || prev.burnchain_tip.consensus_hash != self.burnchain_tip.consensus_hash
+            || prev.burnchain_tip.block_height != self.burnchain_tip.block_height
+            || prev.chain_view != self.chain_view
+            || prev.chain_view_stable_consensus_hash != self.chain_view_stable_consensus_hash
+            || prev.last_anchor_block_hash != self.last_anchor_block_hash
+            || prev.last_anchor_block_txid != self.last_anchor_block_txid
+            || prev.highest_stacks_neighbor != self.highest_stacks_neighbor
+            || prev.bound_neighbor_key != self.bind_nk
+            || prev.peer_version != self.peer_version
+            || prev.local_peer != self.local_peer
+            || prev.current_reward_sets.len() != self.current_reward_sets.len()
+            || prev.stacker_db_configs != self.stacker_db_configs
+            || prev.active_peers.len() != self.peers.len()
+            || prev.connection_opts.as_ref() != &self.connection_opts
+        {
+            return false;
+        }
+        if !prev
+            .current_reward_sets
+            .iter()
+            .zip(self.current_reward_sets.iter())
+            .all(|((k1, v1), (k2, v2))| {
+                k1 == k2
+                    && v1.anchor_block_consensus_hash == v2.anchor_block_consensus_hash
+                    && v1.anchor_block_hash == v2.anchor_block_hash
+            })
+        {
+            return false;
+        }
+        prev.active_peers
+            .iter()
+            .zip(self.peers.values())
+            .all(|(snap, convo)| {
+                snap.neighbor_key == convo.to_neighbor_key()
+                    && snap.authenticated == convo.is_authenticated()
+                    && snap.outbound == convo.is_outbound()
+                    && snap.instantiated == convo.instantiated()
+                    && snap.stackerdb_contract_ids.as_slice() == convo.get_stackerdb_contract_ids()
+            })
+    }
+
     /// Publish an updated `RpcNetworkSnapshot` for concurrent RPC workers and return the stored `Arc`.
     pub fn publish_rpc_snapshot(&self, ibd: bool) -> Arc<RpcNetworkSnapshot> {
         self.rpc_network_snapshot
             .store(self.build_rpc_snapshot(ibd))
+    }
+
+    /// Publish an updated `RpcNetworkSnapshot` only if snapshot-visible `PeerNetwork` state
+    /// changed since the previous snapshot, avoiding per-tick deep clones and write locks.
+    pub fn publish_rpc_snapshot_if_changed(&self, ibd: bool) -> Arc<RpcNetworkSnapshot> {
+        let prev = self.rpc_network_snapshot.load();
+        if self.rpc_snapshot_matches(&prev, ibd) {
+            return prev;
+        }
+        self.publish_rpc_snapshot(ibd)
     }
 
     /// Get the current epoch
@@ -5883,25 +5956,35 @@ impl PeerNetwork {
         })
         .expect("FATAL: with_attachments_downloader should be infallable (not connected)");
 
-        let rpc_snapshot = self.publish_rpc_snapshot(ibd);
+        let has_http_work = !http_poll_state.ready.is_empty()
+            || !http_poll_state.new.is_empty()
+            || self
+                .http
+                .as_ref()
+                .map(|http| !http.peers.is_empty() || !http.connecting.is_empty())
+                .unwrap_or(false);
 
-        PeerNetwork::with_network_state(self, |ref mut network, ref mut network_state| {
-            let http_stacks_msgs = PeerNetwork::with_http(network, |ref mut net, ref mut http| {
-                let mut node_state = StacksNodeState::new_with_snapshot(
-                    net,
-                    rpc_snapshot,
-                    sortdb,
-                    chainstate,
-                    mempool,
-                    handler_args,
-                    txindex,
-                );
-                http.run(network_state, &mut node_state, http_poll_state)
-            });
-            network_result.consume_http_uploads(http_stacks_msgs);
-            Ok(())
-        })
-        .expect("FATAL: with_network_state should be infallable (not connected)");
+        if has_http_work {
+            let rpc_snapshot = self.publish_rpc_snapshot_if_changed(ibd);
+            PeerNetwork::with_network_state(self, |ref mut network, ref mut network_state| {
+                let http_stacks_msgs =
+                    PeerNetwork::with_http(network, |ref mut net, ref mut http| {
+                        let mut node_state = StacksNodeState::new_with_snapshot(
+                            net,
+                            rpc_snapshot,
+                            sortdb,
+                            chainstate,
+                            mempool,
+                            handler_args,
+                            txindex,
+                        );
+                        http.run(network_state, &mut node_state, http_poll_state)
+                    });
+                network_result.consume_http_uploads(http_stacks_msgs);
+                Ok(())
+            })
+            .expect("FATAL: with_network_state should be infallable (not connected)");
+        }
 
         let external_rpc_relay_msgs = self.drain_http_relay_messages();
         if !external_rpc_relay_msgs.is_empty() {
@@ -5927,7 +6010,7 @@ impl PeerNetwork {
         );
 
         // Publish updated neighbor / tip / StackerDB metadata after P2P dispatch
-        self.publish_rpc_snapshot(ibd);
+        self.publish_rpc_snapshot_if_changed(ibd);
 
         self.log_neighbors();
         debug!("<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< End Network Dispatch <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<");

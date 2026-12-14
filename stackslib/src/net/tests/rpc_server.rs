@@ -791,3 +791,88 @@ fn test_rpc_startup_error_hint_for_fd_exhaustion() {
     )));
     assert!(rpc_startup_error_hint(&busy_err, 8).is_none());
 }
+
+#[test]
+fn test_rpc_server_lifo_worker_affinity_and_burst_scaling() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let rpc_test = TestRPC::setup(function_name!());
+    rpc_test.peer_1.network.publish_rpc_snapshot(false);
+
+    let seen_threads = Arc::new(Mutex::new(Vec::<thread::ThreadId>::new()));
+    let burst_barrier: Arc<Mutex<Option<Arc<Barrier>>>> = Arc::new(Mutex::new(None));
+
+    let seen_hook = Arc::clone(&seen_threads);
+    let barrier_hook = Arc::clone(&burst_barrier);
+    let ro_hook: UnconfirmedStateSyncHook = Arc::new(move |_, _| {
+        seen_hook.lock().unwrap().push(thread::current().id());
+        let maybe_barrier = barrier_hook.lock().unwrap().clone();
+        if let Some(b) = maybe_barrier {
+            b.wait();
+        }
+    });
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let (server, _) = spawn_test_server(&rpc_test, bind_addr, 4, 32, None, Some(ro_hook));
+    let server_addr = server.bound_addr();
+
+    // Give all 4 workers a moment to enter the idle LIFO stack before sequential probes.
+    thread::sleep(Duration::from_millis(20));
+
+    // 1. Sequential requests with brief pauses must repeatedly wake the most-recently-used
+    //    worker thread (LIFO affinity) instead of rotating across all 4 workers.
+    for _ in 0..10 {
+        let mut req = StacksHttpRequest::new_getinfo(server_addr.into(), None);
+        req.preamble_mut().keep_alive = false;
+        let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+        assert_eq!(
+            parse_http_response(server_addr, &req, &raw)
+                .preamble()
+                .status_code,
+            200
+        );
+        // Allow the worker to return to the top of the idle stack before sending the next request.
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let seq_threads: Vec<thread::ThreadId> = seen_threads.lock().unwrap().drain(..).collect();
+    assert_eq!(seq_threads.len(), 10);
+    let hot_thread = seq_threads[0];
+    let hot_hits = seq_threads.iter().filter(|&&id| id == hot_thread).count();
+    assert!(
+        hot_hits >= 8,
+        "expected LIFO affinity to reuse the hottest worker for sequential requests, got {hot_hits}/10 hits across {} distinct threads",
+        seq_threads.iter().collect::<HashSet<_>>().len()
+    );
+
+    // 2. A concurrent burst of 3 requests must still immediately fan out across 3 distinct workers.
+    *burst_barrier.lock().unwrap() = Some(Arc::new(Barrier::new(3)));
+    let mut handles = vec![];
+    for _ in 0..3 {
+        handles.push(thread::spawn(move || {
+            let mut req = StacksHttpRequest::new_getinfo(server_addr.into(), None);
+            req.preamble_mut().keep_alive = false;
+            let raw = send_http_request_raw(server_addr, &req.try_serialize().unwrap());
+            assert_eq!(
+                parse_http_response(server_addr, &req, &raw)
+                    .preamble()
+                    .status_code,
+                200
+            );
+        }));
+    }
+    for jh in handles {
+        jh.join().unwrap();
+    }
+
+    let burst_distinct: HashSet<thread::ThreadId> =
+        seen_threads.lock().unwrap().drain(..).collect();
+    assert_eq!(
+        burst_distinct.len(),
+        3,
+        "expected concurrent burst to fan out across 3 distinct worker threads"
+    );
+
+    server.shutdown_and_join();
+}
